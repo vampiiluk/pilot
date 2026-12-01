@@ -35,7 +35,9 @@ class GunicornManager:
         cfg = self.bench.config.admin
         self.admin_config_path.parent.mkdir(parents=True, exist_ok=True)
         self.admin_config_path.write_text(
-            f'bind = "127.0.0.1:{cfg.internal_port}"\n'
+            # Bind all interfaces, not just loopback, so a host port-forward
+            # (e.g. DroidSpace forwarding 7001) reaches admin; nginx still uses 127.0.0.1.
+            f'bind = "0.0.0.0:{cfg.internal_port}"\n'
             f"workers = 1\n"
             f"threads = 4\n"
             f'worker_class = "gthread"\n'

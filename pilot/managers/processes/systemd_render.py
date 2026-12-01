@@ -177,7 +177,8 @@ class SystemdRenderer(ServiceRenderer):
             f"[Unit]\n"
             f"Description={self.bench_name} admin (socket)\n\n"
             f"[Socket]\n"
-            f"ListenStream=127.0.0.1:{port}\n\n"
+            # All interfaces, not just loopback, so a host port-forward reaches admin.
+            f"ListenStream=0.0.0.0:{port}\n\n"
             f"[Install]\n"
             f"WantedBy=default.target\n"
         )

@@ -146,7 +146,7 @@ def test_gunicorn_manager_generates_admin_config(tmp_path: Path) -> None:
     config_path = bench.config_path / "admin-gunicorn.conf.py"
     assert config_path.exists()
     content = config_path.read_text()
-    assert f'bind = "127.0.0.1:{bench.config.admin.internal_port}"' in content
+    assert f'bind = "0.0.0.0:{bench.config.admin.internal_port}"' in content
     assert "workers = 1" in content
     assert "threads = 4" in content
     assert 'worker_class = "gthread"' in content
