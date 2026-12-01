@@ -101,7 +101,11 @@ def test_canonical_redirect_with_explicit_primary(tmp_path: Path) -> None:
     )
     config = _site_config(tmp_path, site)
 
-    assert 'if ($host != "www.example.com")' in config
+    assert "map $host $pilot_redirect_" in config
+    assert "default 1;" in config
+    assert '"www.example.com" 0;' in config
+    assert '"origin.www.example.com" 0;' in config
+    assert "if ($pilot_redirect_" in config
     assert "return 301 $scheme://www.example.com$request_uri;" in config
 
 
@@ -452,14 +456,16 @@ def test_admin_vhost_offloads_editor_dashboard_and_in_app_embed_assets(tmp_path:
     assert "application/javascript text/javascript text/css application/json" in config
 
 
-def test_site_vhost_proxies_only_the_site_editor_and_its_sign_in_to_the_admin(tmp_path: Path) -> None:
+def test_site_vhost_proxies_the_full_admin_dashboard_under_pilot(tmp_path: Path) -> None:
     config = _site_config(tmp_path, _BASE_SITE)
-    start = config.index("location ~ ^/_pilot/(login|")
-    block = config[start : config.index("}", start)]
 
     assert "location ^~ /_pilot/editor-assets/ {" in config
     assert "location ^~ /_pilot/assets/ {" in config
-    assert "(login|editor/site/[^/]+|api/v1/(bootstrap|health|auth/session|sites/[^/]+/editor/.+))$" in block
+    assert "location = /_pilot {" in config
+    assert "location ^~ /_pilot/ {" in config
+    assert "location ~ ^/_pilot/(login|" not in config
+    start = config.index("location ^~ /_pilot/ {")
+    block = config[start : config.index("}", start)]
     assert "rewrite ^/_pilot(/.*)$ $1 break;" in block
     assert "proxy_pass         http://127.0.0.1:" in block
     assert 'proxy_set_header   Cookie             "sid=$cookie_pilot_sid";' in block
@@ -992,7 +998,8 @@ def test_a_serving_alias_serves_static_files(tmp_path: Path) -> None:
     assert "location ^~ /_pilot/embed/cloud-settings/ {" in alias_block
     assert "location ^~ /_pilot/embed/cloud-settings/esm/chunks/ {" in alias_block
     assert f"root {tmp_path}/sites/{_PLACEHOLDER_SITE.name}/public;" in alias_block
-    assert "return 301" not in alias_block
+    # no alias-wide redirect to a canonical host; only the /_pilot mount normalises to a trailing slash
+    assert "$request_uri;" not in alias_block
 
 
 def test_a_serving_alias_serves_public_files_of_any_extension(tmp_path: Path) -> None:

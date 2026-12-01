@@ -279,7 +279,17 @@ class NginxConfigRenderer:
             groups.setdefault(key, []).append(domain)
         for (ssl, public_scheme, client_ip_source), domains in groups.items():
             vhosts.append(self._site_vhost(site, domains, ssl, public_scheme, client_ip_source))
+        for index, vhost in enumerate(vhosts, start=1):
+            vhost.canonical_map = (
+                self._canonical_map_name(site.name, index, self.bench.config.name) if vhost.canonical else ""
+            )
         return vhosts
+
+    @staticmethod
+    def _canonical_map_name(site_name: str, index: int, bench_name: str) -> str:
+        """A unique nginx map variable name for a site vhost's canonical-redirect serving set."""
+        safe = re.sub(r"[^A-Za-z0-9_]", "_", f"{bench_name}_{site_name}")
+        return f"pilot_redirect_{safe}_{index}"
 
     @staticmethod
     def _unrouted_scheme(client_ip_source: str) -> str:
@@ -316,6 +326,7 @@ class NginxConfigRenderer:
             name=site.name,
             public_root=f"{self.bench.path}/sites/{site.name}/public",
             canonical=canonical,
+            canonical_map="",
         )
 
     def _admin_vhost(self, ssl: bool) -> SimpleNamespace:
@@ -397,6 +408,15 @@ class NginxConfigRenderer:
                 admin_static=_admin_static_dir(), admin_port=config.admin.internal_port
             ),
             "vhosts": vhosts,
+            # Canonical redirect serving sets: a request on a listed host serves, everything else 301s to canonical.
+            "canonical_maps": [
+                SimpleNamespace(
+                    name=vhost.canonical_map,
+                    serving_hosts=[vhost.canonical, f"origin.{vhost.canonical}"],
+                )
+                for vhost in vhosts
+                if getattr(vhost, "canonical_map", "")
+            ],
             "aliases": aliases or [],
         }
 

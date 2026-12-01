@@ -3,6 +3,18 @@ upstream bench-{{ upstream_name }} {
     keepalive 32;
 }
 
+{# Per-vhost canonical-redirect serving sets. A listed host serves; every other host 301s to
+   the canonical domain. The origin host (origin.<canonical>) must serve directly: redirecting
+   it makes a Cloudflare Worker fetch its own route, which Cloudflare rejects as a 1042 loop. #}
+{% for canonical in canonical_maps %}
+map $host ${{ canonical.name }} {
+    default 1;
+    {% for host in canonical.serving_hosts %}
+    "{{ host }}" 0;
+    {% endfor %}
+}
+
+{% endfor %}
 {% if realtime_socket %}
 # The realtime unit may use either target. max_fails=0 retries the socket on every request.
 upstream realtime-{{ upstream_name }} {
@@ -383,7 +395,7 @@ server {
     location / {
         access_log {{ logs_path }}/nginx-access.log pilot_access;
         {% if vhost.canonical %}
-        if ($host != "{{ vhost.canonical }}") {
+        if (${{ vhost.canonical_map }}) {
             return 301 {{ vhost.public_scheme }}://{{ vhost.canonical }}$request_uri;
         }
 
