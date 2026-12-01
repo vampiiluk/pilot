@@ -1,137 +1,38 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { Alert, Button, ErrorMessage, Select, Spinner, TextInput, toast } from 'frappe-ui'
+import { Alert, Button, Dialog, ErrorMessage, Select, Spinner, TextInput } from 'frappe-ui'
+import { onMounted, ref } from 'vue'
 
-import { settingsApi } from '@/api/settings'
-import type { S3ProviderOption } from '@/types/settings'
-import { errorMessage } from '@/utils/error'
+import { useObjectStorage } from '@/composables/settings/useObjectStorage'
 
-const loading = ref(true)
-const saving = ref(false)
-const disconnecting = ref(false)
-const error = ref('')
-const accessKey = ref('')
-const secretKey = ref('')
-const bucket = ref('')
-const provider = ref('')
-const region = ref('')
-const endpointUrl = ref('')
-const secretKeySet = ref(false)
-const providers = ref<S3ProviderOption[]>([])
-const loadingRegions = ref(false)
+const {
+  loading,
+  saving,
+  disconnecting,
+  error,
+  accessKey,
+  secretKey,
+  bucket,
+  provider,
+  region,
+  endpointUrl,
+  secretKeySet,
+  loadingRegions,
+  connected,
+  providerLabel,
+  providerOptions,
+  regionOptions,
+  canSave,
+  load,
+  save,
+  disconnect,
+} = useObjectStorage()
 
-const connected = computed(() => Boolean(accessKey.value && bucket.value && secretKeySet.value))
-const providerLabel = computed(
-  () => providers.value.find((p) => p.value === provider.value)?.label || provider.value,
-)
-const providerOptions = computed(() =>
-  providers.value.map((p) => ({ label: p.label, value: p.value })),
-)
-const regionOptions = computed(
-  () =>
-    providers.value
-      .find((p) => p.value === provider.value)
-      ?.regions.map((r) => ({ label: r, value: r })) || [],
-)
+const showDisconnect = ref(false)
 
-// Frappe regions come from Central, so they load only when that provider is picked.
-const loadFrappeRegions = async () => {
-  const frappe = providers.value.find((p) => p.value === 'frappe')
-  if (!frappe) return
+const confirmDisconnect = async () => {
+  await disconnect()
 
-  loadingRegions.value = true
-  try {
-    frappe.regions = await settingsApi.frappeStorageRegions()
-  } catch (e) {
-    error.value = errorMessage(e, 'Could not read Frappe storage regions from Central.')
-  } finally {
-    loadingRegions.value = false
-  }
-}
-
-// Also on `providers`: a reload after save replaces the list and empties Frappe's regions.
-watch([provider, providers], async ([current], [previous]) => {
-  if (previous && current !== previous) {
-    endpointUrl.value = ''
-  }
-  if (current === 'frappe') {
-    await loadFrappeRegions()
-  }
-  if (!regionOptions.value.some((o) => o.value === region.value)) {
-    region.value = regionOptions.value[0]?.value || ''
-  }
-})
-
-// Every required field, so Connect stays dead until the form could succeed.
-const canSave = computed(
-  () =>
-    Boolean(accessKey.value.trim()) &&
-    Boolean(bucket.value.trim()) &&
-    Boolean(provider.value) &&
-    Boolean(region.value) &&
-    (secretKeySet.value || Boolean(secretKey.value.trim())),
-)
-
-const load = async () => {
-  loading.value = true
-  try {
-    const data = await settingsApi.get()
-    providers.value = data.s3_providers || []
-    const s3 = data.s3 || {}
-    accessKey.value = s3.access_key || ''
-    bucket.value = s3.bucket || ''
-    provider.value = s3.provider || providers.value[0]?.value || ''
-    region.value = s3.region || ''
-    endpointUrl.value = s3.endpoint_url || ''
-    secretKeySet.value = !!s3.secret_key_set
-  } catch (e) {
-    error.value = errorMessage(e, 'Could not load settings.')
-  } finally {
-    loading.value = false
-  }
-}
-
-const save = async () => {
-  saving.value = true
-  error.value = ''
-  try {
-    await settingsApi.update({
-      s3: {
-        access_key: accessKey.value.trim(),
-        secret_key: secretKey.value.trim(),
-        bucket: bucket.value.trim(),
-        provider: provider.value,
-        region: region.value,
-        endpoint_url: endpointUrl.value.trim(),
-      },
-    })
-    secretKey.value = ''
-    toast.success('Object storage settings saved')
-    await load()
-  } catch (e) {
-    error.value = errorMessage(e, 'Could not save object storage settings.')
-  } finally {
-    saving.value = false
-  }
-}
-
-const disconnect = async () => {
-  disconnecting.value = true
-  try {
-    await settingsApi.update({ s3: { disconnect: true } })
-    accessKey.value = ''
-    secretKey.value = ''
-    bucket.value = ''
-    provider.value = providers.value[0]?.value || ''
-    region.value = ''
-    endpointUrl.value = ''
-    secretKeySet.value = false
-    toast.success('Object storage disconnected')
-  } catch (e) {
-    toast.error(errorMessage(e, 'Could not disconnect object storage.'))
-  } finally {
-    disconnecting.value = false
-  }
+  showDisconnect.value = false
 }
 
 onMounted(load)
@@ -145,7 +46,6 @@ onMounted(load)
   <div v-else class="space-y-6">
     <Alert
       v-if="!connected"
-      class="border border-outline-gray-2"
       theme="blue"
       title="Why connect object storage?"
       :dismissible="false"
@@ -159,33 +59,51 @@ onMounted(load)
 
     <div
       v-if="connected"
-      class="flex sm:flex-row flex-col sm:justify-between sm:items-center gap-3"
+      class="flex items-center gap-3 p-4 border border-outline-gray-3 border-dashed rounded-7"
     >
-      <div>
-        <p class="font-medium text-ink-gray-8">Connected to {{ bucket }}</p>
-        <p class="text-ink-gray-5 text-p-sm">{{ providerLabel }} · Access key {{ accessKey }}</p>
+      <span class="place-items-center grid bg-surface-gray-2 rounded-full size-10 shrink-0">
+        <span class="size-5 text-ink-gray-8 lucide-hard-drive" aria-hidden="true" />
+      </span>
+
+      <div class="flex flex-col flex-1 gap-0.5 min-w-0">
+        <p class="flex items-center gap-2 text-base-semibold text-ink-gray-8">
+          <span class="truncate">{{ bucket }}</span>
+
+          <span class="flex items-center gap-1.5 text-ink-gray-6 text-sm">
+            <span class="bg-surface-green-5 rounded-full size-1.5" />
+            Connected
+          </span>
+        </p>
+
+        <p class="text-ink-gray-5 text-p-sm truncate">
+          {{ providerLabel }}
+          · Access key {{ accessKey }}
+        </p>
       </div>
 
       <Button
-        class="flex-1 sm:flex-none"
+        label="Disconnect"
         theme="red"
+        icon-left="lucide-unplug"
         :loading="disconnecting"
-        @click="disconnect"
-        >Disconnect</Button
-      >
+        @click="showDisconnect = true"
+      />
     </div>
 
     <div class="space-y-4">
-      <TextInput label="Bucket" v-model="bucket" placeholder="storage-bucket" />
-      <TextInput
-        label="Endpoint URL"
-        v-model="endpointUrl"
-        placeholder="Optional for AWS, DigitalOcean, and Hetzner"
-      />
       <div class="flex sm:flex-row flex-col gap-4">
-        <Select label="Provider" v-model="provider" :options="providerOptions" class="w-full" />
         <Select
+          side="bottom"
+          label="Provider"
+          required
+          v-model="provider"
+          :options="providerOptions"
+          class="w-full"
+        />
+        <Select
+          side="bottom"
           label="Region"
+          required
           v-model="region"
           :options="regionOptions"
           :disabled="loadingRegions"
@@ -194,18 +112,28 @@ onMounted(load)
         />
       </div>
 
+      <TextInput label="Bucket" required v-model="bucket" placeholder="storage-bucket" />
+      <TextInput
+        label="Endpoint URL"
+        v-model="endpointUrl"
+        placeholder="Optional for AWS, DigitalOcean, and Hetzner"
+      />
+
       <div class="flex sm:flex-row flex-col gap-4">
         <TextInput
           label="Access Key"
+          required
           v-model="accessKey"
           placeholder="AKIA…"
           class="w-full"
         />
         <TextInput
           label="Secret Key"
+          :required="!secretKeySet"
           type="password"
+          autocomplete="new-password"
           v-model="secretKey"
-          :placeholder="secretKeySet ? '••••••••' : 'Secret key'"
+          :placeholder="secretKeySet ? '********' : 'Secret key'"
           class="w-full"
         />
       </div>
@@ -218,4 +146,24 @@ onMounted(load)
       </div>
     </div>
   </div>
+
+  <Dialog v-model="showDisconnect" title="Disconnect object storage" size="sm">
+    <p class="text-ink-gray-7 text-p-base">
+      Backups stop going to this bucket until you connect storage again.
+    </p>
+
+    <template #actions>
+      <div class="flex justify-end gap-2">
+        <Button variant="ghost" label="Cancel" @click="showDisconnect = false" />
+
+        <Button
+          variant="solid"
+          theme="red"
+          label="Disconnect"
+          :loading="disconnecting"
+          @click="confirmDisconnect"
+        />
+      </div>
+    </template>
+  </Dialog>
 </template>

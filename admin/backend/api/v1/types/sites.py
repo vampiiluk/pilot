@@ -11,10 +11,13 @@ class SiteResource(TypedDict):
     broken: bool
     provisioning: bool
     setup_complete: bool
+    primary_domain: str
+    ssl: bool
+    uptime_percent: NotRequired[float | None]
+    requests: NotRequired[list[int]]
 
 
 class SiteDetail(SiteResource):
-    ssl: bool
     tls: bool
     installable_apps: list[str]
     http_port: int
@@ -25,6 +28,15 @@ class SiteDetail(SiteResource):
 
 class WildcardDomains(TypedDict):
     domains: list[str]
+
+
+class SiteTemplate(TypedDict):
+    name: str
+    apps: list[str]
+
+
+class SiteTemplates(TypedDict):
+    templates: list[SiteTemplate]
 
 
 class MigrationStarted(TypedDict):

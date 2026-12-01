@@ -3,8 +3,10 @@ import test from 'node:test'
 
 import {
   matchesUpdateFilter,
+  needsMigrate,
   opTitle,
   patchSkipped,
+  skippedPatches,
   pendingActionLabel,
   siteNames,
   siteStatus,
@@ -117,7 +119,9 @@ test('matchesUpdateFilter groups the states behind each tab', () => {
   assert.equal(matchesUpdateFilter({ state: 'needs_attention' }, 'attention'), true)
   assert.equal(matchesUpdateFilter({ state: 'revert_failed' }, 'attention'), true)
   assert.equal(matchesUpdateFilter({ state: 'completed' }, 'completed'), true)
-  assert.equal(matchesUpdateFilter({ state: 'reverted' }, 'reverted'), true)
+  assert.equal(matchesUpdateFilter({ state: 'reverted' }, 'closed'), true)
+  assert.equal(matchesUpdateFilter({ state: 'dismissed' }, 'closed'), true)
+  assert.equal(matchesUpdateFilter({ state: 'stopped' }, 'closed'), true)
 })
 
 test('matchesUpdateFilter survives an unknown filter or a stateless operation', () => {
@@ -132,6 +136,8 @@ test('every operation state belongs to exactly one tab', () => {
   const states = [
     'completed',
     'reverted',
+    'dismissed',
+    'stopped',
     'needs_attention',
     'revert_failed',
     'preparing',
@@ -155,4 +161,30 @@ test('pendingActionLabel describes a queued action', () => {
   assert.equal(pendingActionLabel({ role: 'retry', status: 'queued' }), 'Retry queued')
   assert.equal(pendingActionLabel({ role: 'bypass_patch', status: 'queued' }), 'Skip patch queued')
   assert.equal(pendingActionLabel({ role: 'restore', status: 'running' }), 'Restore in progress')
+})
+
+test('needsMigrate is true when any selected app needs a migrate or has no flag', () => {
+  const updates = {
+    crm: { has_migrate_changes: false },
+    hrms: { has_migrate_changes: true },
+    helpdesk: {},
+  }
+  assert.equal(needsMigrate([], updates), false)
+  assert.equal(needsMigrate(['crm'], updates), false)
+  assert.equal(needsMigrate(['crm', 'hrms'], updates), true)
+  assert.equal(needsMigrate(['helpdesk'], updates), true)
+  assert.equal(needsMigrate(['unknown'], updates), true)
+})
+
+test('skippedPatches lists only bypass_patch decisions', () => {
+  const op = {
+    decisions: [
+      { action: 'bypass_patch', patch: 'app.patches.one', site: 'site1.localhost' },
+      { action: 'dismiss', state: 'needs_attention' },
+    ],
+  }
+  assert.deepEqual(
+    skippedPatches(op).map((decision) => decision.patch),
+    ['app.patches.one'],
+  )
 })

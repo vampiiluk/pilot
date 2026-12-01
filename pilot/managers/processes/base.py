@@ -8,6 +8,7 @@ try:
 except ImportError:  # Python 3.11
 
     def override(func):
+        """Mark a method that replaces a base method."""
         return func
 
 
@@ -15,9 +16,8 @@ from pilot.managers.processes.local import ProcessDefinition, ProcessManager
 
 
 class UnitGroup(Enum):
-    WORKLOAD = auto()  # web, socketio, workers, redis - what `pilot stop` stops
+    WORKLOAD = auto()  # web, socketio, workers, redis and app processes - what `pilot stop` stops
     ADMIN = auto()  # the control plane - survives `pilot stop`
-    WEB = auto()  # just web, for reload_workers(web_only=True)
 
 
 class ServiceRenderer(ABC):
@@ -34,26 +34,43 @@ class ServiceRenderer(ABC):
 class ManagedProcessManager(ProcessManager, ABC):
     """Base lifecycle for production process managers."""
 
-    @abstractmethod
-    def write_config(self) -> None: ...
+    @property
+    @override
+    def process_definitions(self) -> list[ProcessDefinition]:
+        """The production process definitions."""
+        return self._prod_process_definitions()
+
+    def check_config(self) -> None:
+        """Build the configuration without writing it, so what would fail to write fails before a stop."""
+        self._prod_process_definitions()
 
     @abstractmethod
-    def install_config(self) -> None: ...
+    def write_config(self) -> None:
+        """Write the process manager config."""
 
     @abstractmethod
-    def reload_manager_config(self) -> None: ...
+    def install_config(self) -> None:
+        """Install the process manager config."""
 
     @abstractmethod
-    def ensure_ready(self) -> None: ...
+    def reload_manager_config(self) -> None:
+        """Make the process manager reread its config."""
 
     @abstractmethod
-    def apply_unit_action(self, action: str, role: UnitGroup) -> None: ...
+    def ensure_ready(self) -> None:
+        """Make the process manager ready to start units."""
 
     @abstractmethod
-    def are_units_running(self, role: UnitGroup) -> bool: ...
+    def apply_unit_action(self, action: str, role: UnitGroup) -> None:
+        """Run an action on a group of units."""
+
+    @abstractmethod
+    def are_units_running(self, role: UnitGroup) -> bool:
+        """Whether a group of units runs."""
 
     @override
     def start(self) -> None:
+        """Start the Admin and the workload."""
         self.write_config()
         self.ensure_ready()
         self.apply_unit_action("start", UnitGroup.ADMIN)
@@ -61,41 +78,77 @@ class ManagedProcessManager(ProcessManager, ABC):
 
     @override
     def start_workload(self) -> None:
+        """Start the workload."""
         self.write_config()
         self.ensure_ready()
         self.apply_unit_action("start", UnitGroup.WORKLOAD)
 
     @override
     def stop(self) -> None:
+        """Stop the workload."""
         self.apply_unit_action("stop", UnitGroup.WORKLOAD)
 
     @override
     def stop_admin(self) -> None:
+        """Stop the Admin."""
         self.apply_unit_action("stop", UnitGroup.ADMIN)
 
     @override
     def restart(self) -> None:
+        """Restart the workload."""
         self.apply_unit_action("restart", UnitGroup.WORKLOAD)
 
     @override
     def restart_admin(self) -> None:
+        """Restart the Admin."""
         self.apply_unit_action("restart", UnitGroup.ADMIN)
 
     @override
     def is_running(self) -> bool:
+        """Whether the workload runs."""
         return self.are_units_running(UnitGroup.WORKLOAD)
 
     @override
     def is_admin_running(self) -> bool:
+        """Whether the Admin runs."""
         return self.are_units_running(UnitGroup.ADMIN)
 
     @override
     def reload_workers(self, web_only: bool = False) -> None:
+        """Restart what runs app code. Socketio restarts only when realtime code changed, so its
+        connections stay open; redis keeps its cache and admin keeps running."""
         self._clear_frappe_cache()
-        if self.is_running():
-            self.apply_unit_action("restart", UnitGroup.WEB if web_only else UnitGroup.WORKLOAD)
+        if not self.is_running():
+            return
+
+        definitions = self.process_definitions
+        realtime = not web_only and self._is_realtime_stale(definitions)
+        self.restart_processes([pd for pd in definitions if self._is_reloaded(pd, web_only, realtime)])
+        if not web_only:
+            self.bench.processes.save_realtime_folders()
+
+    def _is_realtime_stale(self, definitions: list[ProcessDefinition]) -> bool:
+        """Whether realtime code changed after the running socketio started. Lite runs realtime in web."""
+        from pilot.managers.platform import HostPlatform
+
+        socketio = [pd for pd in definitions if pd.name == "socketio"]
+        if not socketio:
+            return False
+        state = self.get_process_states(socketio).get("socketio")
+        started = HostPlatform.get_process_start_time(state.pid) if state and state.pid else None
+        return started is None or self.bench.processes.is_realtime_changed_since(started)
+
+    @staticmethod
+    def _is_reloaded(pd: ProcessDefinition, web_only: bool, realtime: bool) -> bool:
+        """Whether a reload restarts the process."""
+        if pd.name == "web":
+            return True
+        if web_only or pd.name == "admin" or (pd.app is None and pd.name.startswith("redis")):
+            return False
+        return realtime or pd.name != "socketio"
 
     def start_admin(self) -> None:
+        """Write the config and start the Admin."""
         self.bench.logs_path.mkdir(parents=True, exist_ok=True)
         self.write_config()
         self.ensure_ready()

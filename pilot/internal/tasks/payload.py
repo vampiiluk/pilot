@@ -16,7 +16,7 @@ from pilot.internal.tasks.args import (
     task_secret_args,
 )
 from pilot.internal.tasks.authoring import task_argv_suffix
-from pilot.internal.tasks.callbacks import validate_callback
+from pilot.internal.tasks.callbacks import CallbackOperations
 from pilot.tasks import Task
 from pilot.tasks.callbacks import TaskCallbacks
 
@@ -32,9 +32,11 @@ class TaskPayload:
     callbacks: dict
     queued_at: str
     bench_root: Path
+    timeout_seconds: int = Task.timeout_seconds
 
     @property
     def metadata(self) -> dict:
+        """The task's meta.json content."""
         return {
             "task_id": self.task_id,
             "command": self.command,
@@ -46,10 +48,12 @@ class TaskPayload:
             "exit_code": None,
             "failure": None,
             "bench_root": str(self.bench_root),
+            "timeout_seconds": self.timeout_seconds,
         }
 
     @property
     def private_files(self) -> dict[str, str]:
+        """The private files to write next to meta.json: secrets and callbacks."""
         files = {}
         if self.secret_args:
             files["secrets.json"] = json.dumps(self.secret_args)
@@ -59,6 +63,7 @@ class TaskPayload:
 
     @property
     def request_fingerprint(self) -> str:
+        """A digest of the command and its identifying arguments."""
         request = json.dumps(
             {"command": self.command, "args": fingerprint_task_args(self.command, self.args)},
             sort_keys=True,
@@ -86,6 +91,7 @@ class TaskPayloadBuilder:
         args: dict,
         callbacks: TaskCallbacks | None,
     ) -> TaskPayload:
+        """The payload for a new task."""
         command_argv = self.build_command_argv(command, args)
         return TaskPayload(
             task_id=self._task_id_generator(),
@@ -97,9 +103,11 @@ class TaskPayloadBuilder:
             callbacks=self.validate_callbacks(callbacks),
             queued_at=datetime.now(UTC).isoformat(),
             bench_root=self._bench_root,
+            timeout_seconds=self._jobs[command].timeout_seconds,
         )
 
     def build_command_argv(self, command: str, args: dict) -> list[str]:
+        """The command line that runs the task module."""
         self.validate_args(command, args)
         return [
             sys.executable,
@@ -110,6 +118,7 @@ class TaskPayloadBuilder:
         ]
 
     def validate_args(self, command: str, args: dict) -> None:
+        """Raise for an unknown command, unsafe values or a missing required argument."""
         if command not in self._required_args:
             raise ValueError(f"Unknown command: {command!r}. Allowed: {sorted(self._required_args)}")
         reject_url_credentials(args)
@@ -123,10 +132,11 @@ class TaskPayloadBuilder:
 
     @staticmethod
     def validate_callbacks(callbacks: TaskCallbacks | None) -> dict:
+        """The validated callbacks by trigger."""
         payload = {}
         for trigger, spec in (callbacks or {}).items():
             if trigger not in ("on_success", "on_failure", "on_cancel"):
                 raise ValueError(f"Unknown callback trigger: {trigger!r}")
             if spec is not None:
-                payload[trigger] = validate_callback(spec)
+                payload[trigger] = CallbackOperations.validate(spec)
         return payload

@@ -1,94 +1,92 @@
 <script setup lang="ts">
 import { useTranslation } from '../translation'
-import { getAccountUrl } from '@frappe/cloud-sdk/api'
-import { Button, ErrorMessage, SettingsRow } from 'frappe-ui'
-import { computed, ref } from 'vue'
+import { Button, SettingsRow } from 'frappe-ui'
+import { computed, watch } from 'vue'
 import Panel from '../components/Panel.vue'
 import { openExternal } from '../external'
-import { useErrorMessage, type Store } from '../store'
+import type { Store } from '../store'
 
 const __ = useTranslation()
-const getErrorMessage = useErrorMessage()
 
 interface Props {
   store: Store
+  active?: boolean
 }
 
 const props = defineProps<Props>()
 
-const context = computed(() => props.store.state.context || {})
-const openingBilling = ref(false)
-const billingError = ref('')
-
-const links = computed(() => [
-  {
-    title: __('Open your server'),
-    description: __('Deploys, scaling, SSH, backups, sites — the full server controls.'),
-    label: __('Open server'),
-    url: context.value.server_url,
+watch(
+  () => props.active,
+  (active) => {
+    if (active) props.store.loadAccountLinks()
   },
-])
+  { immediate: true },
+)
 
-const openBilling = async () => {
-  if (openingBilling.value) return
+type Row = { title: string; description: string; label?: string; url?: string; disabled?: boolean }
 
-  openingBilling.value = true
-  billingError.value = ''
+// Each button opens one task for this site in Frappe Cloud, so nobody starts at its list of servers.
+const rows = computed<Row[]>(() => {
+  const links = props.store.state.accountLinks
+  const isTrial = props.store.isOnTrial()
 
-  try {
-    const response = context.value.account_url
-      ? { url: context.value.account_url }
-      : await getAccountUrl()
+  const rows: Row[] = [
+    {
+      title: __('Server on Frappe Cloud'),
+      description: isTrial
+        ? __('Server access comes with a paid plan. Upgrade to use it.')
+        : __('Deploys, scaling, SSH, console and snapshots.'),
+      label: __('Open server'),
+      url: links?.server,
+      disabled: isTrial,
+    },
+    {
+      title: __('Frappe Cloud account'),
+      description: __('Team members, payment methods, all invoices and account settings.'),
+      label: __('Open account'),
+      url: links?.billing,
+    },
+  ]
 
-    if (!response?.url) throw new Error(__('Central is not configured.'))
+  // A trial ends on its own, so only a paid site has a subscription to end.
+  if (!isTrial)
+    rows.push({
+      title: __('End subscription'),
+      description: __('Cancel your plan and delete this site. You confirm it in Frappe Cloud.'),
+      label: __('End subscription'),
+      url: links?.end_subscription,
+    })
 
-    openExternal(response.url)
-  } catch (exception) {
-    billingError.value = getErrorMessage(exception)
-  } finally {
-    openingBilling.value = false
-  }
-}
+  return rows
+})
 </script>
 
 <template>
-  <Panel :title="__('Advanced')" :description="__('Deeper controls for your server.')">
+  <Panel
+    :title="__('Advanced')"
+    :description="__('Your site runs on Frappe Cloud. The Frappe Cloud dashboard has the full controls.')"
+    :loading="!store.state.accountLinks && !store.state.accountLinksError"
+    :error="store.state.accountLinksError"
+    :error-title="__(`Couldn't load your server links`)"
+    @retry="store.loadAccountLinks()"
+  >
     <div class="divide-y divide-outline-gray-1 border-t border-outline-gray-1">
       <SettingsRow
-        class="flex-col items-start gap-3 sm:flex-row sm:items-center sm:gap-8"
-        v-for="link in links"
-        :key="link.title"
+        v-for="row in rows"
+        :key="row.title"
         label-for=""
-        :title="link.title"
-        :description="link.description"
+        :title="row.title"
+        class="flex-col items-start gap-3 sm:flex-row sm:items-center sm:gap-8"
+        :description="row.description"
       >
         <Button
-          v-if="link.url"
+          v-if="row.label"
           icon-right="lucide-arrow-up-right"
-          :label="link.label"
-          @click="openExternal(link.url)"
-        />
-
-        <span v-else class="text-p-sm text-ink-gray-5">{{ __("Not configured") }}</span>
-      </SettingsRow>
-
-      <SettingsRow
-        label-for=""
-        :title="__('Account & billing')"
-        class="flex-col items-start gap-3 sm:flex-row sm:items-center sm:gap-8"
-        :description="
-          __('Payment methods, invoices, billing email and account settings.')
-        "
-      >
-        <Button
-          icon-right="lucide-arrow-up-right"
-          :disabled="openingBilling"
-          :label="openingBilling ? __('Opening billing') : __('Manage billing')"
-          @click="openBilling"
+          :label="row.label"
+          :disabled="row.disabled"
+          @click="openExternal(row.url)"
         />
       </SettingsRow>
     </div>
-
-    <ErrorMessage :message="billingError" class="mt-2" />
   </Panel>
 </template>

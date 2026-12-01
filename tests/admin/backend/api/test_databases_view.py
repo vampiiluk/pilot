@@ -10,7 +10,7 @@ import pytest
 from pilot.config import BenchConfig
 from pilot.exceptions import DatabaseError
 
-_PROVIDER = "admin.backend.providers.database.DatabaseDiagnosticsProvider"
+_PROVIDER = "admin.backend.providers.database.diagnostics.DatabaseDiagnosticsProvider"
 
 
 def _patched_provider(**attributes):
@@ -55,6 +55,16 @@ def test_diagnostics_returns_provider_payload(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.get_json() == payload
+
+
+@pytest.mark.parametrize("name", ["MemoryHigh", "MemoryMax"])
+def test_service_memory_limits_cannot_be_queued(tmp_path: Path, name: str) -> None:
+    client = _client(tmp_path / "benches" / "current")
+    response = client.post(f"/api/v1/database/configurations/{name}", json={"value": 4500})
+
+    assert response.status_code == 409
+    assert "Pilot computes this limit" in response.get_json()["error"]["message"]
+    assert not list((tmp_path / "benches" / "current" / "tasks").glob("*/meta.json"))
 
 
 def test_database_quick_actions_returns_capability_payload(tmp_path: Path) -> None:
@@ -168,7 +178,6 @@ def test_database_configuration_queues_typed_guarded_task(tmp_path: Path) -> Non
         "variable": "connect_timeout",
         "value_json": "20",
         "idempotency_key": "connect-timeout-20",
-        "resource_key": "database-server",
     }
 
 
@@ -244,7 +253,6 @@ def test_database_configuration_routes_guarded_variables_to_specialized_tasks(
     assert queue.call_args.kwargs == {
         **task_argument,
         "idempotency_key": "config-guarded-variable",
-        "resource_key": "database-server",
     }
 
 
@@ -339,7 +347,7 @@ def test_restart_database_queues_guarded_non_cancellable_task(tmp_path: Path) ->
         patch("admin.backend.api.v1.databases._quick_actions", return_value=actions),
         patch("admin.backend.api.v1.databases.RestartDatabaseTask.queue", return_value="task-1") as queue,
         patch(
-            "admin.backend.api.v1.databases.accepted_task_response",
+            "admin.backend.api.requests.accepted_task_response",
             return_value=({"task_id": "task-1"}, 202),
         ),
     ):
@@ -353,7 +361,6 @@ def test_restart_database_queues_guarded_non_cancellable_task(tmp_path: Path) ->
     actions.require_restart.assert_called_once()
     assert queue.call_args.kwargs == {
         "idempotency_key": "restart-once",
-        "resource_key": "database-server",
     }
 
 
@@ -395,7 +402,7 @@ def test_performance_schema_queues_guarded_task(tmp_path: Path) -> None:
             return_value="task-2",
         ) as queue,
         patch(
-            "admin.backend.api.v1.databases.accepted_task_response",
+            "admin.backend.api.requests.accepted_task_response",
             return_value=({"task_id": "task-2"}, 202),
         ),
     ):
@@ -410,7 +417,6 @@ def test_performance_schema_queues_guarded_task(tmp_path: Path) -> None:
     assert queue.call_args.kwargs == {
         "state": "enabled",
         "idempotency_key": "performance-on",
-        "resource_key": "database-server",
     }
 
 
@@ -465,7 +471,7 @@ def test_innodb_buffer_pool_size_queues_guarded_task(tmp_path: Path) -> None:
             return_value="task-3",
         ) as queue,
         patch(
-            "admin.backend.api.v1.databases.accepted_task_response",
+            "admin.backend.api.requests.accepted_task_response",
             return_value=({"task_id": "task-3"}, 202),
         ),
     ):
@@ -480,7 +486,6 @@ def test_innodb_buffer_pool_size_queues_guarded_task(tmp_path: Path) -> None:
     assert queue.call_args.kwargs == {
         "size_mb": 256,
         "idempotency_key": "pool-256",
-        "resource_key": "database-server",
     }
 
 
@@ -495,7 +500,7 @@ def test_max_connections_queues_guarded_task(tmp_path: Path) -> None:
             return_value="task-4",
         ) as queue,
         patch(
-            "admin.backend.api.v1.databases.accepted_task_response",
+            "admin.backend.api.requests.accepted_task_response",
             return_value=({"task_id": "task-4"}, 202),
         ),
     ):
@@ -510,7 +515,6 @@ def test_max_connections_queues_guarded_task(tmp_path: Path) -> None:
     assert queue.call_args.kwargs == {
         "max_connections": 40,
         "idempotency_key": "connections-40",
-        "resource_key": "database-server",
     }
 
 
@@ -605,29 +609,49 @@ def test_sizing_actions_return_range_errors_as_unprocessable(
 
 
 @pytest.mark.parametrize(
-    "path",
+    ("path", "body", "queue_target"),
     [
-        "/api/v1/database/configurations/connect_timeout",
-        "/api/v1/database/quick-actions/restart",
-        "/api/v1/database/quick-actions/performance-schema",
-        "/api/v1/database/quick-actions/innodb-buffer-pool-size",
-        "/api/v1/database/quick-actions/max-connections",
+        ("configurations/connect_timeout", {"value": 20}, "_queue_configuration_change"),
+        ("quick-actions/restart", None, "RestartDatabaseTask.queue"),
+        ("quick-actions/performance-schema", {"enabled": True}, "SetPerformanceSchemaTask.queue"),
+        ("quick-actions/innodb-buffer-pool-size", {"size_mb": 256}, "SetInnoDBBufferPoolSizeTask.queue"),
+        ("quick-actions/max-connections", {"max_connections": 40}, "SetMaxDatabaseConnectionsTask.queue"),
+        ("quick-actions/memory-share", {"memory_share": 0.6}, "SetMariaDBMemoryShareTask.queue"),
     ],
 )
-def test_database_mutations_are_forbidden_when_bench_management_is_disabled(
+def test_database_settings_queue_without_bench_management(
     tmp_path: Path,
     path: str,
+    body: dict | None,
+    queue_target: str,
 ) -> None:
     client = _client(
         tmp_path / "benches" / "current",
         allow_bench_management=False,
     )
-    with patch("admin.backend.api.v1.databases._quick_actions") as actions:
-        response = client.post(path)
+    actions = Mock()
+    actions.require_performance_schema.return_value = {"enabled": False}
+    actions.require_innodb_buffer_pool_size.return_value = {"current_mb": 128}
+    actions.require_max_connections.return_value = {"current": 50}
+    configurations = Mock()
+    configurations.prepare_change.return_value = {"changed": True}
+    with (
+        patch("admin.backend.api.v1.databases._quick_actions", return_value=actions),
+        patch("admin.backend.api.v1.databases._configurations", return_value=configurations),
+        patch(f"admin.backend.api.v1.databases.{queue_target}", return_value="task-1") as queue,
+        patch(
+            "admin.backend.api.requests.accepted_task_response",
+            return_value=({"task_id": "task-1"}, 202),
+        ),
+        patch(
+            "admin.backend.api.v1.databases.accepted_task_response",
+            return_value=({"task_id": "task-1"}, 202),
+        ),
+    ):
+        response = client.post(f"/api/v1/database/{path}", json=body)
 
-    assert response.status_code == 403
-    assert response.get_json()["error"]["code"] == "bench_management_forbidden"
-    actions.assert_not_called()
+    assert response.status_code == 202
+    queue.assert_called_once()
 
 
 def test_diagnostics_maps_unexpected_failure_to_500(tmp_path: Path) -> None:
@@ -701,6 +725,32 @@ def test_lockwaits_maps_unsupported_engine_to_422(tmp_path: Path) -> None:
     assert response.get_json()["error"]["code"] == "lockwaits_unavailable"
 
 
+def test_deadlocks_pass_the_site_and_return_the_report(tmp_path: Path) -> None:
+    client = _client(tmp_path / "benches" / "current")
+    report = {"log_path": "/x/mariadb-error.log", "print_all_deadlocks": True, "deadlocks": []}
+    patcher, provider = _patched_provider(**{"get_deadlocks.return_value": report})
+    with patcher:
+        response = client.get("/api/v1/database/deadlocks?site=one.local")
+
+    assert response.status_code == 200
+    assert response.get_json() == report
+    provider.get_deadlocks.assert_called_once_with("one.local", None, None)
+
+
+def test_deadlocks_take_a_range_with_an_offset(tmp_path: Path) -> None:
+    client = _client(tmp_path / "benches" / "current")
+    patcher, provider = _patched_provider(**{"get_deadlocks.return_value": {"deadlocks": []}})
+    with patcher:
+        ok = client.get("/api/v1/database/deadlocks?since=2026-11-12T07:00:00.000Z")
+        naive = client.get("/api/v1/database/deadlocks?since=2026-11-12T07:00:00")
+
+    since = provider.get_deadlocks.call_args.args[1]
+    assert ok.status_code == 200
+    assert since.isoformat() == "2026-11-12T07:00:00+00:00"
+    assert naive.status_code == 422
+    assert naive.get_json()["error"]["code"] == "invalid_filter"
+
+
 def test_kill_process_succeeds(tmp_path: Path) -> None:
     client = _client(tmp_path / "benches" / "current")
     patcher, provider = _patched_provider()
@@ -733,14 +783,17 @@ def test_kill_process_maps_missing_process_to_422(tmp_path: Path) -> None:
     assert response.get_json()["error"]["code"] == "kill_failed"
 
 
-def test_kill_process_forbidden_when_bench_management_disabled(tmp_path: Path) -> None:
+def test_the_analyzer_works_without_bench_management(tmp_path: Path) -> None:
     client = _client(tmp_path / "benches" / "current", allow_bench_management=False)
-    patcher, provider = _patched_provider()
+    patcher, provider = _patched_provider(**{"get_process_list.return_value": []})
     with patcher:
-        response = client.post("/api/v1/database/processlist/kill", json={"process_id": 4096})
+        listed = client.get("/api/v1/database/processlist")
+        killed = client.post("/api/v1/database/processlist/kill", json={"process_id": 4096})
+        purged = client.post("/api/v1/database/binlogs/purge", json={"up_to": "mysql-bin.000002"})
 
-    assert response.status_code == 403
-    provider.kill_process.assert_not_called()
+    assert [listed.status_code, killed.status_code, purged.status_code] == [200, 200, 200]
+    provider.kill_process.assert_called_once_with(4096)
+    provider.purge_binlogs.assert_called_once_with("mysql-bin.000002")
 
 
 def test_purge_requires_up_to(tmp_path: Path) -> None:
@@ -760,16 +813,6 @@ def test_purge_maps_unknown_file_to_422(tmp_path: Path) -> None:
     assert response.get_json()["error"]["code"] == "purge_failed"
 
 
-def test_purge_forbidden_when_bench_management_disabled(tmp_path: Path) -> None:
-    client = _client(tmp_path / "benches" / "current", allow_bench_management=False)
-    with patch(f"{_PROVIDER}.purge_binlogs") as purge, patch(f"{_PROVIDER}.__init__", return_value=None):
-        response = client.post("/api/v1/database/binlogs/purge", json={"up_to": "mysql-bin.000002"})
-
-    assert response.status_code == 403
-    assert response.get_json()["error"]["code"] == "bench_management_forbidden"
-    purge.assert_not_called()
-
-
 def test_binlog_listing_still_allowed_when_bench_management_disabled(tmp_path: Path) -> None:
     client = _client(tmp_path / "benches" / "current", allow_bench_management=False)
     patcher, _ = _patched_provider(**{"get_binlog_files.return_value": []})
@@ -780,7 +823,7 @@ def test_binlog_listing_still_allowed_when_bench_management_disabled(tmp_path: P
 
 
 def test_diagnostics_reports_unsupported_for_sqlite_bench(tmp_path: Path) -> None:
-    from admin.backend.providers.database import NO_DATABASE_SERVER
+    from admin.backend.providers.database.diagnostics import NO_DATABASE_SERVER
 
     client = _client(tmp_path / "benches" / "current", db_type="sqlite")
     response = client.get("/api/v1/database/diagnostics")
@@ -794,7 +837,7 @@ def test_diagnostics_reports_unsupported_for_sqlite_bench(tmp_path: Path) -> Non
 
 
 def test_binlogs_rejected_for_sqlite_bench(tmp_path: Path) -> None:
-    from admin.backend.providers.database import NO_DATABASE_SERVER
+    from admin.backend.providers.database.diagnostics import NO_DATABASE_SERVER
 
     client = _client(tmp_path / "benches" / "current", db_type="sqlite")
     response = client.get("/api/v1/database/binlogs")
@@ -804,7 +847,7 @@ def test_binlogs_rejected_for_sqlite_bench(tmp_path: Path) -> None:
 
 
 def test_purge_rejected_for_sqlite_bench(tmp_path: Path) -> None:
-    from admin.backend.providers.database import NO_DATABASE_SERVER
+    from admin.backend.providers.database.diagnostics import NO_DATABASE_SERVER
 
     client = _client(tmp_path / "benches" / "current", db_type="sqlite")
     response = client.post("/api/v1/database/binlogs/purge", json={"up_to": "mysql-bin.000002"})
@@ -840,7 +883,9 @@ def test_a_performance_section_returns_the_provider_payload(tmp_path: Path) -> N
     }
     patcher, provider = _patched_provider(**{"get_redundant_indexes.return_value": section})
     with patcher:
-        response = client.get("/api/v1/database/performance-report?report_type=redundant_indexes&site=shop.local")
+        response = client.get(
+            "/api/v1/database/performance-report?report_type=redundant_indexes&site=shop.local"
+        )
 
     assert response.status_code == 200
     assert response.get_json() == section
@@ -899,3 +944,30 @@ def test_a_performance_section_maps_unsupported_engine_to_422(tmp_path: Path) ->
 
     assert response.status_code == 422
     assert response.get_json()["error"]["code"] == "performance_report_unavailable"
+
+
+def test_memory_share_queues_guarded_task(tmp_path: Path) -> None:
+    client = _client(tmp_path / "benches" / "current")
+    actions = Mock()
+    with (
+        patch("admin.backend.api.v1.databases._quick_actions", return_value=actions),
+        patch(
+            "admin.backend.api.v1.databases.SetMariaDBMemoryShareTask.queue", return_value="task-5"
+        ) as queue,
+        patch("admin.backend.api.requests.accepted_task_response", return_value=({"task_id": "task-5"}, 202)),
+    ):
+        response = client.post("/api/v1/database/quick-actions/memory-share", json={"memory_share": 0.6})
+
+    assert response.status_code == 202
+    actions.require_memory_share.assert_called_once_with(0.6)
+    assert queue.call_args.kwargs["memory_share"] == 0.6
+
+
+@pytest.mark.parametrize("payload", [{}, {"memory_share": "0.6"}, {"memory_share": True}])
+def test_memory_share_must_be_a_number(tmp_path: Path, payload: dict) -> None:
+    response = _client(tmp_path / "benches" / "current").post(
+        "/api/v1/database/quick-actions/memory-share", json=payload
+    )
+
+    assert response.status_code == 422
+    assert response.get_json()["error"]["code"] == "invalid_memory_share"

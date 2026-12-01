@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shlex
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 
@@ -49,7 +49,7 @@ def make_bench(tmp_path: Path, gunicorn: GunicornConfig | None = None) -> Bench:
 
 def test_gunicorn_config_defaults() -> None:
     cfg = GunicornConfig()
-    assert cfg.workers == 2
+    assert cfg.workers is None
     assert cfg.threads == 8
     assert cfg.timeout == 120
     assert cfg.worker_class == "gthread"
@@ -114,17 +114,22 @@ def test_gunicorn_worker_class_must_not_be_empty(tmp_path: Path) -> None:
         bench.config.validate()
 
 
-def test_gunicorn_manager_generates_config_file(tmp_path: Path) -> None:
-    bench = make_bench(tmp_path)
+@pytest.mark.parametrize(("workers", "expected"), [(None, 4), (3, 3)], ids=["one per CPU", "set by hand"])
+def test_gunicorn_manager_generates_config_file(tmp_path: Path, workers, expected) -> None:
+    bench = make_bench(tmp_path, GunicornConfig(workers=workers))
     bench.config_path.mkdir(parents=True, exist_ok=True)
 
-    GunicornManager(bench).generate_config()
+    with patch("pilot.managers.platform.HostPlatform.available_cpu_count", new_callable=PropertyMock, return_value=4):
+        GunicornManager(bench).generate_config()
+    bench.config.write(tmp_path)
 
     config_path = bench.config_path / "gunicorn.conf.py"
     assert config_path.exists()
     content = config_path.read_text()
     assert 'bind = "127.0.0.1:8000"' in content
-    assert "workers = 2" in content
+    assert f"workers = {expected}" in content
+    # Only a hand-set count is pinned in bench.toml.
+    assert BenchConfig.from_file(tmp_path / "bench.toml").gunicorn.workers == workers
     assert "threads = 8" in content
     # threads > 0 forces gthread because sync workers ignore threads
     assert 'worker_class = "gthread"' in content
@@ -147,6 +152,7 @@ def test_gunicorn_manager_generates_admin_config(tmp_path: Path) -> None:
     assert 'worker_class = "gthread"' in content
     # No preload so create_app (and its idle watchdog) runs in the worker.
     assert "preload_app = False" in content
+    assert "control_socket_disable = True" in content
 
 
 def test_gunicorn_manager_bind_uses_bench_http_port(tmp_path: Path) -> None:
@@ -339,8 +345,11 @@ def test_only_lite_and_admin_cap_glibc_arenas(tmp_path: Path) -> None:
     assert "MALLOC_ARENA_MAX" not in _definitions(bench).python_env()
     admin = next(pd for pd in _definitions(bench).prod_process_definitions() if pd.name == "admin")
     assert admin.env["MALLOC_ARENA_MAX"] == "2"
+
+
 def test_python_processes_run_unbuffered(tmp_path: Path) -> None:
     bench = make_bench(tmp_path, GunicornConfig())
+    bench.config.admin.enabled = True
     definitions = _definitions(bench)
 
     dev = {pd.name: pd for pd in definitions.process_definitions()}
@@ -365,7 +374,7 @@ def test_unbuffered_env_reaches_service_units(tmp_path: Path) -> None:
     bench = make_bench(tmp_path, GunicornConfig())
     web = next(pd for pd in _definitions(bench).prod_process_definitions() if pd.name == "web")
 
-    assert "Environment=PYTHONUNBUFFERED=1" in SystemdRenderer("test-bench").render(web)
+    assert 'Environment="PYTHONUNBUFFERED=1"' in SystemdRenderer("test-bench").render(web)
     assert 'PYTHONUNBUFFERED="1"' in SupervisorRenderer("test-bench", bench.logs_path).render(web)
 
 

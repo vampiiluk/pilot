@@ -1,25 +1,42 @@
 from __future__ import annotations
 
+import re
 import shutil
 from typing import TYPE_CHECKING
 
 from pilot.core.app.revisions import RevisionPin
 from pilot.exceptions import BenchError, CommandError
-from pilot.utils import run_command
+from pilot.internal.command import run_command
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pilot.core.app import App
     from pilot.internal.git import GitRepo
 
-_FETCH_TIMEOUT_SECONDS = 30
-
 
 class AppRepository:
+    fetch_timeout_seconds = 30
+    history_margin_seconds = 24 * 60 * 60  # committer clocks drift, so history reaches a little further back
+    # Changes `frappe migrate` syncs into the database, as Frappe Cloud decides a migrate deploy.
+    migrate_paths = tuple(
+        re.compile(pattern)
+        for pattern in (
+            r"\w+/patches\.txt",
+            r"\w+/hooks\.py",
+            r"\w+/fixtures/",
+            r"\w+/\w+/custom/",
+            r"frappe/geo/languages\.json",
+            r"\w+/\w+/\w+/(.+)/\1\.json",
+        )
+    )
+
     def __init__(self, app: "App") -> None:
         self.app = app
 
     @property
     def repo(self) -> "GitRepo":
+        """The git repository of the app."""
         from pilot.internal.git import GitRepo
 
         return GitRepo(self.app.path, self.git_config)
@@ -48,15 +65,35 @@ class AppRepository:
         return pin is not None and not self.is_on_revision(pin)
 
     def update_target(self) -> RevisionPin | None:
-        """The fixed revision this app would update to, or None when there is none. (forward only)"""
-        entry = self.marketplace_entry
-        if entry:
-            release = self.forward_release(entry)
-            return RevisionPin.from_marketplace_release(release) if release else None
+        """The fixed revision this app would update to, or None (forward only). A marketplace
+        app follows the registry's releases, or its branch tip with `follow_branch` or no release."""
+        entry = None if self.app.config.follow_branch else self.marketplace_entry
+        release = self.newest_release(entry) if entry else None
+        if release is not None:
+            is_newer = self._is_ahead_of_installed(release["commit"], release.get("version", ""))
+            return RevisionPin.from_marketplace_release(release) if is_newer else None
         if not self.app.config.branch:
             return None
         tip = self.repo.remote_branch_sha(self.app.config.branch)
         return RevisionPin(kind="commit", ref=tip) if tip else None
+
+    def has_migrate_changes(self, pin: RevisionPin) -> bool:
+        """Whether moving to `pin` changes anything migrate syncs. True when the diff is unknown."""
+        self.fetch_missing_commit(pin.ref)
+        files = self.repo.get_changed_files(self.installed_hash, pin.ref)
+        if files is None:
+            return True
+        return any(pattern.match(path) for pattern in self.migrate_paths for path in files)
+
+    def fetch_missing_commit(self, commit: str) -> None:
+        """Fetch `commit` unless it is local. A shallow clone takes it without history,
+        since a plain fetch into one downloads the whole repository."""
+        repo = self.repo
+        if repo.has_commit(commit):
+            return
+        self._sync_remote_url()
+        depth = ["--depth=1"] if repo.is_shallow else []
+        repo.fetch(*depth, commit, timeout=self.fetch_timeout_seconds)
 
     @property
     def marketplace_entry(self) -> dict | None:
@@ -70,50 +107,57 @@ class AppRepository:
             return None
         return entry
 
-    def forward_release(self, marketplace_entry: dict) -> dict | None:
-        """The newest release advertised for this app's branch, when git says it
-        is ahead of the checked-out commit. Releases arrive newest-first."""
+    def newest_release(self, marketplace_entry: dict) -> dict | None:
+        """The newest release the registry advertises for this app's branch."""
         from pilot.integrations.marketplace import Marketplace
 
-        newest = next(
+        return next(
             (
-                r
-                for r in Marketplace.releases(marketplace_entry["name"])
-                if r.get("branch") == self.app.config.branch
+                release
+                for release in Marketplace.releases(marketplace_entry["name"])
+                if release.get("branch") == self.app.config.branch and release.get("commit")
             ),
             None,
         )
-        if newest is None or not newest.get("commit"):
-            return None
-        return newest if self._is_ahead_of_installed(newest["commit"], newest.get("version", "")) else None
 
     def _is_ahead_of_installed(self, commit: str, version: str) -> bool:
         """Whether `commit` descends from HEAD. A stale registry can advertise an older
-        release, so only proven descent counts. When a shallow clone holds both commits
-        without the history between them, a strictly newer version decides."""
+        release, so only proven descent counts. A shallow clone fetches the history it
+        lacks first, since a branch can lower its version. When that fetch fails, the
+        version decides, then the commit date."""
         installed = self.installed_hash
         if installed == commit:
             return False
         if not installed:
             return True  # HEAD is unreadable - moving to the published commit is the fix
+        self.fetch_missing_commit(commit)
         repo = self.repo
-        if not repo.has_commit(commit):
-            self._sync_remote_url()
-            # Fetching a descendant also brings the history that links it to HEAD.
-            repo.fetch(commit, timeout=_FETCH_TIMEOUT_SECONDS)
         if repo.is_ancestor(installed, commit):
             return True
         if not repo.has_commit(commit) or repo.is_ancestor(commit, installed):
             return False
-        return self._is_newer_than_installed(version)
+        if repo.is_shallow and self.fetch_history_since(installed, commit):
+            return repo.is_ancestor(installed, commit)
+        return self._is_newer_than_installed(commit, version)
 
-    def _is_newer_than_installed(self, version: str) -> bool:
+    def fetch_history_since(self, installed: str, commit: str) -> bool:
+        """Fetch the history of `commit` back to a day before `installed` was committed,
+        which proves descent without the whole repository. False when the fetch fails."""
+        since = self.repo.get_commit_time(installed) - self.history_margin_seconds
+        return self.repo.fetch(f"--shallow-since=@{since}", commit, timeout=self.fetch_timeout_seconds)
+
+    def _is_newer_than_installed(self, commit: str, version: str) -> bool:
+        """A newer version, or the same version at a later commit, since develop releases share one."""
         from pilot._vendor.packaging.version import InvalidVersion, Version
 
         try:
-            return Version(version) > Version(self.app.installed_version)
+            release, installed = Version(version), Version(self.app.installed_version)
         except InvalidVersion:
             return False
+        if release != installed:
+            return release > installed
+        repo = self.repo
+        return repo.get_commit_time(commit) > repo.get_commit_time(self.installed_hash)
 
     @property
     def remote_url(self) -> str:
@@ -135,6 +179,7 @@ class AppRepository:
         return git_env(self.git_config)
 
     def get_default_branch(self) -> str:
+        """The default branch of the remote."""
         import subprocess
 
         remote, environment = self.remote_url, self.git_env
@@ -162,11 +207,13 @@ class AppRepository:
 
     @staticmethod
     def is_commit_hash(ref: str) -> bool:
+        """Whether the ref looks like a commit hash."""
         import re
 
         return bool(re.fullmatch(r"[0-9a-f]{7,40}", ref))
 
     def clone_rev(self, commit: str) -> None:
+        """Clone the repository at one commit."""
         # Git fetches a commit on its own only by its full SHA; a short one is found in the full history.
         if len(commit) == 40 and self.depth_flags and not self.app.path.exists():
             try:
@@ -198,10 +245,14 @@ class AppRepository:
         )
         run_command(["git", "-C", path, "checkout", "--quiet", "FETCH_HEAD"])
 
-    def clone(self) -> None:
-        target = self.app.config.branch or self.get_default_branch()
-        if self.is_commit_hash(target):
-            self.clone_rev(target)
+    def clone(self, on_progress: Callable[[str], None] = lambda message: None) -> None:
+        """Clone the repository on its branch or commit."""
+        branch = self.app.config.branch or self.get_default_branch()
+        if self.is_commit_hash(branch):
+            on_progress(
+                f"{self.app.config.name} is checked out at a commit with no branch; pass --branch with --commit."
+            )
+            self.clone_rev(branch)
         else:
             run_command(
                 [
@@ -209,17 +260,18 @@ class AppRepository:
                     "clone",
                     self.remote_url,
                     "--branch",
-                    target,
+                    branch,
                     *self.depth_flags,
                     str(self.app.path),
                 ],
                 env=self.git_env,
                 stream_output=True,
             )
-            self.app.config.branch = target
+            self.app.config.branch = branch
 
     @property
     def is_shallow(self) -> bool:
+        """Whether the clone is shallow."""
         return self.repo.is_shallow
 
     @property
@@ -232,6 +284,7 @@ class AppRepository:
 
     @staticmethod
     def pack_threads() -> int:
+        """The number of threads git may use to pack."""
         import os
 
         cpus = os.cpu_count() or 1
@@ -283,6 +336,7 @@ class AppRepository:
         )
 
     def switch_branch(self, branch: str) -> None:
+        """Switch the clone to another branch."""
         if not self.app.is_cloned:
             raise BenchError(f"'{self.app.config.name}' is not cloned at {self.app.path}")
 
@@ -290,7 +344,7 @@ class AppRepository:
         self._sync_remote_url()
         # A named refspec creates origin/<branch> even in a single-branch clone.
         refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
-        if not repo.fetch(*self.depth_flags, refspec, timeout=_FETCH_TIMEOUT_SECONDS * 10):
+        if not repo.fetch(*self.depth_flags, refspec, timeout=self.fetch_timeout_seconds * 10):
             raise BenchError(f"Could not fetch branch '{branch}' of '{self.app.config.name}'.")
         repo.abort_merge_rebase()
         stashed = repo.stash_all()
@@ -301,6 +355,7 @@ class AppRepository:
         self.app.config.branch = branch
 
     def checkout_pinned_target(self, pin: RevisionPin) -> None:
+        """Check out the pinned tag or commit."""
         if pin.kind == "tag":
             self._sync_remote_url()
             self.repo.prune_stale_temp_packs()
@@ -314,6 +369,9 @@ class AppRepository:
 
     def checkout_pinned_commit(self, sha: str) -> None:
         """Check out a specific commit SHA, staying on the app's configured branch."""
+        if self.repo.has_commit(sha):
+            self._checkout_pinned_ref(sha)
+            return
         self._sync_remote_url()
         self.repo.prune_stale_temp_packs()
         try:
@@ -349,8 +407,10 @@ class AppRepository:
         check anything out. The stash is left alone on success: the revision being
         moved to is free to conflict with it, and dropping it would lose work.
         """
-        stashed = self.repo.stash_all()
+        if self.is_at_pinned_ref(ref):
+            return
         branch = self.app.config.branch
+        stashed = self.repo.stash_all()
         if branch and not self.is_commit_hash(branch) and self.repo.checkout_new_branch(branch, ref):
             return
         try:
@@ -359,3 +419,10 @@ class AppRepository:
             if stashed:
                 self.repo.stash_pop()
             raise
+
+    def is_at_pinned_ref(self, ref: str) -> bool:
+        """Check both the revision and configured branch before touching local edits."""
+        branch = self.app.config.branch
+        if branch and not self.is_commit_hash(branch) and self.repo.branch != branch:
+            return False
+        return self.repo.get_commit_sha(ref) == self.repo.head_sha != ""

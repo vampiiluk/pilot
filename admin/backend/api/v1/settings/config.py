@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import smtplib
+from typing import ClassVar
 
 from pilot.config import BenchConfig, FirewallRule, S3Config, WafCondition, WafRule, WorkerGroup
 from pilot.config.alert_limit import RESOURCE_LIMIT_FIELDS
+from pilot.config.bench import ONBOARDING_STATES
 from pilot.config.llm import LLMConfig
 from pilot.config.mail import MailConfig
-from pilot.core.alerts import check_mail_credentials
+from pilot.config.webhook import WebhookEndpoint
+from pilot.config.worker import parse_timeout
+from pilot.core.notification.mail import AlertMail
 
 
 def _coerce_int(value):
@@ -18,16 +22,37 @@ def _coerce_int(value):
 
 
 class ConfigPatcher:
+    group_types: ClassVar[dict[str, type]] = {
+        "bench": dict,
+        "lite_mode": dict,
+        "letsencrypt": dict,
+        "workers": list,
+        "firewall": dict,
+        "proxy": dict,
+        "waf": dict,
+        "llm": dict,
+        "s3": dict,
+        "resource_limits": dict,
+        "webhook_endpoints": list,
+        "mail": dict,
+    }
+
     def __init__(self, config: BenchConfig, data: dict, mail: MailConfig | None = None) -> None:
         self.config = config
         self.data = data
         self.mail = mail or MailConfig()
 
     def apply(self) -> str | None:
-        self._apply_bench()
+        """Apply the patch; return an error message or None."""
+        if error := self.get_group_type_error():
+            return error
+        if error := self._apply_bench():
+            return error
         self._apply_lite_mode()
+        self._apply_letsencrypt()
         self._apply_workers()
         self._apply_firewall()
+        self._apply_proxy()
         self._apply_waf()
         if error := self._apply_llm():
             return error
@@ -35,6 +60,7 @@ class ConfigPatcher:
             return error
         if error := self._apply_resource_limits():
             return error
+        self._apply_webhook_endpoints()
         if error := self._apply_mail():
             return error
         try:
@@ -43,7 +69,16 @@ class ConfigPatcher:
             return str(error)
         return None
 
-    def _apply_bench(self) -> None:
+    def get_group_type_error(self) -> str | None:
+        """The error when a settings group has the wrong type, or None."""
+        for name, expected in self.group_types.items():
+            value = self.data.get(name)
+            if value is not None and not isinstance(value, expected):
+                return f"{name} must be {'a list' if expected is list else 'an object'}."
+        return None
+
+    def _apply_bench(self) -> str | None:
+        """Apply the bench fields."""
         bench = self.data.get("bench") or {}
         if "http_port" in bench:
             self.config.http_port = int(bench["http_port"])
@@ -51,15 +86,28 @@ class ConfigPatcher:
             self.config.socketio_port = int(bench["socketio_port"])
         if "default_branch" in bench:
             self.config.default_branch = str(bench["default_branch"]).strip()
-        if "allow_developer_mode" in bench:
-            self.config.allow_developer_mode = bool(bench["allow_developer_mode"])
+        if "enable_code_editor" in bench:
+            self.config.enable_code_editor = bool(bench["enable_code_editor"])
+        if "onboarding" in bench:
+            if bench["onboarding"] not in ONBOARDING_STATES:
+                return f"bench.onboarding must be one of: {', '.join(repr(state) for state in ONBOARDING_STATES)}"
+            self.config.onboarding = bench["onboarding"]
+        return None
 
     def _apply_lite_mode(self) -> None:
+        """Apply the lite mode fields."""
         lite_mode = self.data.get("lite_mode") or {}
         if "enabled" in lite_mode:
             self.config.lite_mode.enabled = bool(lite_mode["enabled"])
 
+    def _apply_letsencrypt(self) -> None:
+        """Apply the Let's Encrypt fields."""
+        letsencrypt = self.data.get("letsencrypt") or {}
+        if "email" in letsencrypt:
+            self.config.letsencrypt.email = str(letsencrypt["email"]).strip()
+
     def _apply_workers(self) -> None:
+        """Apply the worker groups."""
         workers = self.data.get("workers")
         if not workers:
             return
@@ -71,11 +119,18 @@ class ConfigPatcher:
             queues = [str(queue) for queue in queues if str(queue).strip()]
             if not queues:
                 continue
-            groups.append(WorkerGroup(queues=queues, count=int(entry.get("count", 1))))
+            groups.append(
+                WorkerGroup(
+                    queues=queues,
+                    count=int(entry.get("count", 1)),
+                    timeout=parse_timeout(entry.get("timeout")),
+                )
+            )
         if groups:
             self.config.workers.groups = groups
 
     def _apply_resource_limits(self) -> str | None:
+        """Apply the resource limits."""
         resource_limits = self.data.get("resource_limits")
         if not resource_limits:
             return None
@@ -85,10 +140,6 @@ class ConfigPatcher:
                 setattr(limits, name, _coerce_int(resource_limits[name]))
         if "site_uptime" in resource_limits:
             limits.site_uptime = bool(resource_limits["site_uptime"])
-        if "webhook_endpoints" in resource_limits:
-            limits.webhook_endpoints = self._webhook_endpoints(
-                resource_limits["webhook_endpoints"] or [], limits.webhook_endpoints
-            )
         if "email_recipients" in resource_limits:
             limits.email_recipients = [
                 address.strip()
@@ -117,6 +168,7 @@ class ConfigPatcher:
         return self._check_mail()
 
     def _patch_mail_fields(self, mail_data: dict) -> str | None:
+        """Apply the mail fields, keeping the password when not given."""
         had_password = bool(self.mail.password)
         previous_server = self.mail.server
         for name in ("server", "email", "login"):
@@ -145,28 +197,38 @@ class ConfigPatcher:
         if not self.mail.server:
             return None
         try:
-            check_mail_credentials(self.mail)
+            AlertMail(self.mail).check_credentials()
         except smtplib.SMTPAuthenticationError:
             return "The mail server rejected that login name and password."
         except (OSError, smtplib.SMTPException) as error:
             return f"Could not reach the mail server: {error}"
         return None
 
+    def _apply_webhook_endpoints(self) -> None:
+        """Apply the webhook endpoints."""
+        if "webhook_endpoints" in self.data:
+            self.config.webhook_endpoints = self.get_webhook_endpoints(
+                self.data["webhook_endpoints"] or [], self.config.webhook_endpoints
+            )
+
     @staticmethod
-    def _webhook_endpoints(entries: list[dict], stored: dict[str, str]) -> dict[str, str]:
+    def get_webhook_endpoints(entries: list[dict], stored: list[WebhookEndpoint]) -> list[WebhookEndpoint]:
         """A blank token keeps the stored one, found by the URL the row was loaded
-        with so editing the URL does not drop it."""
-        endpoints: dict[str, str] = {}
+        with so editing the URL does not drop it. No events means every event."""
+        tokens = {endpoint.url: endpoint.token for endpoint in stored}
+        endpoints = []
         for entry in entries:
             url = str(entry.get("url", "")).strip()
             if not url:
                 continue
-            token = str(entry.get("token", "")).strip()
             loaded_as = str(entry.get("original_url", "")).strip() or url
-            endpoints[url] = token or stored.get(loaded_as, "")
+            token = str(entry.get("token", "")).strip() or tokens.get(loaded_as, "")
+            events = [str(event) for event in entry.get("events") or []]
+            endpoints.append(WebhookEndpoint(url, token, events))
         return endpoints
 
     def _apply_firewall(self) -> None:
+        """Apply the firewall fields."""
         firewall = self.data.get("firewall")
         if firewall is None:
             return
@@ -178,8 +240,15 @@ class ConfigPatcher:
         if "rules" in firewall:
             firewall_config.rules = self._parse_firewall_rules(firewall["rules"] or [])
 
+    def _apply_proxy(self) -> None:
+        """Apply the proxy fields."""
+        proxy = self.data.get("proxy")
+        if proxy is not None and "cloudflare" in proxy:
+            self.config.proxy.cloudflare = bool(proxy["cloudflare"])
+
     @staticmethod
     def _parse_firewall_rules(entries: list[dict]) -> list[FirewallRule]:
+        """The firewall rules from the payload."""
         rules = []
         for entry in entries:
             ip = str(entry.get("ip", "")).strip()
@@ -195,6 +264,7 @@ class ConfigPatcher:
         return rules
 
     def _apply_waf(self) -> None:
+        """Apply the WAF fields."""
         waf = self.data.get("waf")
         if waf is None:
             return
@@ -204,6 +274,7 @@ class ConfigPatcher:
 
     @staticmethod
     def _apply_waf_scalars(waf: dict, waf_config) -> None:
+        """Apply the WAF scalar fields."""
         if "enabled" in waf:
             waf_config.enabled = bool(waf["enabled"])
         if "mode" in waf:
@@ -218,6 +289,7 @@ class ConfigPatcher:
             waf_config.inspect_responses = bool(waf["inspect_responses"])
 
     def _apply_waf_lists(self, waf: dict, waf_config) -> None:
+        """Apply the WAF exclusions and custom rules."""
         if "exclusions" in waf:
             waf_config.exclusions = [
                 str(line).strip() for line in (waf["exclusions"] or []) if str(line).strip()
@@ -231,6 +303,7 @@ class ConfigPatcher:
 
     @staticmethod
     def _parse_waf_rule(data: dict) -> WafRule:
+        """A WAF rule from the payload."""
         conditions = [
             WafCondition(
                 field=str(condition.get("field", "")).strip(),
@@ -250,6 +323,7 @@ class ConfigPatcher:
         )
 
     def _apply_s3(self) -> str | None:
+        """Apply the S3 fields, or disconnect S3."""
         s3 = self.data.get("s3") or {}
         if not s3:
             return None
@@ -269,6 +343,7 @@ class ConfigPatcher:
 
     @staticmethod
     def _update_s3_config(s3: dict, s3_config: S3Config) -> None:
+        """Copy the given S3 fields into the config."""
         if "access_key" in s3:
             s3_config.access_key = str(s3["access_key"]).strip()
         secret_key = str(s3.get("secret_key", "")).strip()
@@ -282,20 +357,29 @@ class ConfigPatcher:
             s3_config.region = str(s3["region"]).strip()
         if "endpoint_url" in s3:
             s3_config.endpoint_url = str(s3["endpoint_url"]).strip()
-        if "max_gb" in s3 and s3["max_gb"] not in ("", None):
-            try:
-                s3_config.max_gb = float(s3["max_gb"])
-            except (TypeError, ValueError):
-                s3_config.max_gb = -1
+        ConfigPatcher._set_s3_max_gb(s3, s3_config)
+        if "upload_migration_backups" in s3:
+            s3_config.upload_migration_backups = bool(s3["upload_migration_backups"])
+
+    @staticmethod
+    def _set_s3_max_gb(s3: dict, s3_config: S3Config) -> None:
+        """Set the offsite quota, leaving the default when it is absent or blank."""
+        if "max_gb" not in s3 or s3["max_gb"] in ("", None):
+            return
+        try:
+            s3_config.max_gb = float(s3["max_gb"])
+        except (TypeError, ValueError):
+            s3_config.max_gb = -1
 
     @staticmethod
     def _s3_max_gb_error(s3_config: S3Config) -> str | None:
-        if s3_config.max_gb <= 0 or s3_config.max_gb > 100:
+        if not 0.5 <= s3_config.max_gb <= 100:
             return "s3.max_gb must be a number between 0.5 and 100."
         return None
 
     @staticmethod
     def _s3_has_any_value(s3_config: S3Config) -> bool:
+        """Whether any S3 field is set."""
         return bool(
             s3_config.access_key
             or s3_config.secret_key
@@ -307,6 +391,7 @@ class ConfigPatcher:
 
     @staticmethod
     def _s3_is_complete(s3_config: S3Config) -> bool:
+        """Whether every S3 field is set."""
         return bool(
             s3_config.access_key
             and s3_config.secret_key
@@ -317,6 +402,7 @@ class ConfigPatcher:
 
     @staticmethod
     def _validate_s3_region(s3_config: S3Config) -> str | None:
+        """The error with the S3 region, or None."""
         if s3_config.provider == "frappe":
             return ConfigPatcher._set_frappe_endpoint(s3_config)
 
@@ -342,7 +428,7 @@ class ConfigPatcher:
         try:
             endpoints = CentralClient().storage_regions()
         except CentralClientError as error:
-            return f"Could not read Frappe storage regions from Central: {error}"
+            return f"Could not read Frappe storage regions from the dashboard: {error}"
 
         if s3_config.region not in endpoints:
             return f"s3.region '{s3_config.region}' does not serve Frappe object storage."
@@ -351,6 +437,7 @@ class ConfigPatcher:
         return None
 
     def _apply_llm(self) -> str | None:
+        """Apply the LLM fields, or disconnect the LLM."""
         llm = self.data.get("llm") or {}
         if not llm:
             return None
@@ -374,6 +461,7 @@ class ConfigPatcher:
 
     @staticmethod
     def _validate_llm_provider(llm_config: LLMConfig) -> str | None:
+        """The error with the LLM provider, or None."""
         from pilot.integrations.llm.registry import known_providers, requires_api_base
 
         if not llm_config.provider:

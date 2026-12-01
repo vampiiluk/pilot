@@ -1,4 +1,5 @@
 import { apiErrorMessage, apiUrl, request, unwrap } from '@/api/client'
+import type { SiteActivity } from '@/types/siteActivity'
 import type { DisabledApp, EnabledApp, SiteApps } from '@/types/siteApps'
 import type {
   Backup,
@@ -9,14 +10,19 @@ import type {
   FrappeCloudConnection,
   RemoteBackupList,
 } from '@/types/siteBackups'
+import type { ConsoleDocType } from '@/types/siteConsole'
 import type { DnsRecords, SiteDomains } from '@/types/siteDomains'
+import type { SiteHistory } from '@/types/siteHistory'
+import type { FailedJob } from '@/types/siteJobs'
 import type { SiteAnalytics, SiteUptime } from '@/types/siteMonitoring'
-import type { SiteStorageReport } from '@/types/siteStorage'
+import type { SiteStorageDay, SiteStorageReport } from '@/types/siteStorage'
 import type {
   MigrationStarted,
   SiteDetail,
   SiteLoginLink,
   SiteResource,
+  SiteTemplate,
+  SiteTemplates,
   WildcardDomains,
 } from '@/types/sites'
 import type { TaskPayload } from '@/types/tasks'
@@ -30,6 +36,36 @@ export const sitesApi = {
 
   storage: (): Promise<SiteStorageReport> => request.get('sites/storage').json(),
 
+  consoleDoctypes: (name: string): Promise<string[]> =>
+    unwrap(request.get(`sites/${encodeURIComponent(name)}/console/doctypes`).json()),
+
+  consoleDoctype: (name: string, doctype: string): Promise<ConsoleDocType> =>
+    unwrap(
+      request
+        .get(`sites/${encodeURIComponent(name)}/console/doctypes/${encodeURIComponent(doctype)}`)
+        .json(),
+    ),
+
+  /** Streams `ConsoleOutputEvent`, then `ConsoleExitEvent` or `ConsoleErrorEvent`. */
+  runConsoleScript: (name: string, code: string, commit: boolean, signal: AbortSignal) =>
+    request.post(`sites/${encodeURIComponent(name)}/console`, {
+      json: { code, commit },
+      timeout: false,
+      signal,
+    }),
+
+  history: (name: string): Promise<SiteHistory> =>
+    request.get(`sites/${encodeURIComponent(name)}/history`).json(),
+
+  activity: (name: string): Promise<SiteActivity> =>
+    request.get(`sites/${encodeURIComponent(name)}/activity`).json(),
+
+  failedJobs: (name: string): Promise<FailedJob[]> =>
+    request.get(`sites/${encodeURIComponent(name)}/failed-jobs`).json(),
+
+  storageHistory: (name: string): Promise<SiteStorageDay[]> =>
+    request.get(`sites/${encodeURIComponent(name)}/storage-history`).json(),
+
   refreshStorage: (name: string): Promise<TaskPayload> =>
     request.post(`sites/${encodeURIComponent(name)}/actions/refresh-storage`).json(),
 
@@ -38,6 +74,20 @@ export const sitesApi = {
 
   create: (payload: Record<string, unknown>): Promise<TaskPayload> =>
     request.post('sites', { json: payload }).json(),
+
+  templates: {
+    list: (): Promise<SiteTemplates> => request.get('site-templates').json(),
+    save: (name: string, apps: string[]): Promise<SiteTemplate> =>
+      unwrap(request.put(`site-templates/${encodeURIComponent(name)}`, { json: { apps } }).json()),
+    remove: (name: string) => request.delete(`site-templates/${encodeURIComponent(name)}`),
+  },
+
+  clone: (source: string, name: string, targetBench: string): Promise<TaskPayload> =>
+    request
+      .post(`sites/${encodeURIComponent(source)}/actions/clone`, {
+        json: { name, target_bench: targetBench },
+      })
+      .json(),
 
   loginLink: (name: string): Promise<SiteLoginLink> =>
     request.post(`sites/${encodeURIComponent(name)}/login`).json(),
@@ -210,7 +260,12 @@ export const sitesApi = {
     ): Promise<DisabledApp | TaskPayload> =>
       request
         .delete(`sites/${encodeURIComponent(name)}/apps/${encodeURIComponent(app)}`, {
-          searchParams: { ...(force ? { force: 'true' } : {}), ...(mode ? { mode } : {}) },
+          // Without the parameter, the API also removes an app that no site uses from the bench.
+          searchParams: {
+            remove_from_bench: 'false',
+            ...(force ? { force: 'true' } : {}),
+            ...(mode ? { mode } : {}),
+          },
           timeout: inlineTimeout,
         })
         .json(),
@@ -219,8 +274,12 @@ export const sitesApi = {
   domains: {
     list: (name: string): Promise<SiteDomains> =>
       request.get(`sites/${encodeURIComponent(name)}/domains`).json(),
-    add: (name: string, domain: string): Promise<TaskPayload> =>
-      request.post(`sites/${encodeURIComponent(name)}/domains`, { json: { domain } }).json(),
+    add: (name: string, domain: string, email = ''): Promise<TaskPayload> =>
+      request
+        .post(`sites/${encodeURIComponent(name)}/domains`, {
+          json: email ? { domain, email } : { domain },
+        })
+        .json(),
     remove: (name: string, domain: string): Promise<TaskPayload> =>
       request
         .delete(`sites/${encodeURIComponent(name)}/domains/${encodeURIComponent(domain)}`)

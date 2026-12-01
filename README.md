@@ -26,7 +26,7 @@ Pilot makes it simple to run Frappe on your own servers. Use the Admin UI to man
 - Integrated marketplace to install apps on sites from Git repositories or the app registry
 - Local development runner for Redis, web, workers, socket.io, and Admin UI
 - Production setup for process managers, nginx, monitoring, domains, and TLS
-- Devtools for investigation: SQL playground, database analyzer, binlog browser, logs, and task history
+- Devtools for investigation: system console (Python and SQL), database analyzer, binlog browser, logs, and task history
 
 ## Requirements
 
@@ -77,6 +77,7 @@ Common commands:
 | `pilot -b <name> setup production` | Configure process manager, nginx, Admin domain, and optional TLS |
 | `pilot -b <name> restart` | Restart production processes |
 | `pilot -b <name> remove production` | Remove production deployment files and services |
+| `pilot -b <name> remove central` | Disable Central management and remove its hostname aliases |
 
 For the full command list, see [Commands](docs/commands.md).
 
@@ -151,11 +152,14 @@ See [Admin UI](docs/admin-ui.md) and [Admin API](docs/admin-api.md).
 - [Commands](docs/commands.md)
 - [Configuration](docs/configuration.md)
 - [App Dependencies](docs/app-dependencies.md)
+- [App Processes](docs/app-processes.md)
 - [Tasks](docs/tasks.md)
 - [Admin API](docs/admin-api.md)
 - [Admin UI](docs/admin-ui.md)
 - [Production](docs/production.md)
+- [Sandbox](docs/sandbox.md)
 - [Domain Provider](docs/domain-provider.md)
+- [Bench and site cloning](docs/cloning.md)
 
 ## Development
 

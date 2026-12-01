@@ -1,13 +1,13 @@
 import { call } from './request.ts'
-import type { Analytics, Backups, BillingProfile, BillingSummary, CloudContext, DnsRecord, Domains, Marketplace, PaymentCheckout, PaymentGateway, PaymentMethodSetup, PaymentStatus, PlanOptions, SiteConfiguration, Storage, TaskStatus, TaskSubmission, Uptime } from './types.ts'
+import type { AccountLinks, Analytics, Backups, BillingProfile, BillingSummary, CloudContext, DnsRecord, DnsRecords, Domains, Invoice, InvoicePdf, Marketplace, PaymentCheckout, PaymentGateway, PaymentMethodSetup, PaymentStatus, PlanChange, PlanOptions, SiteConfiguration, Storage, TaskStatus, TaskSubmission, Uptime } from './types.ts'
 
-export { CloudSettingsError, isMigrationConflict } from './request.ts'
+export { CloudSettingsError, isMigrationConflict, isNotConnectedToCentral } from './request.ts'
 export type * from './types.ts'
 
 
 export const getContext = () => call<CloudContext>('get_context', {}, 'GET')
 
-export const getAccountUrl = () => call<{ url: string }>('get_account_url', {}, 'GET')
+export const getAccountUrl = () => call<AccountLinks>('get_account_url', {}, 'GET')
 
 export const getBilling = () => call<BillingSummary>('get_billing', {}, 'GET')
 
@@ -25,7 +25,7 @@ export const getPlanOptions = ({ provider, region }: PlanFilters = {}) => {
   return call<PlanOptions>('get_plan_options', args, 'GET')
 }
 
-export const changePlan = (plan: string) => call('change_plan', { plan })
+export const changePlan = (plan: string) => call<PlanChange>('change_plan', { plan })
 
 export const getBillingProfile = () => call<BillingProfile>('get_billing_profile', {}, 'GET')
 
@@ -56,7 +56,19 @@ export const createPaymentMethodCheckout = (redirectUrl: string, gateway: string
 export const confirmPaymentMethodCheckout = (reference: string) =>
   call<PaymentStatus>('confirm_payment_method_checkout', { reference })
 
-export const reconcilePaymentSetup = () => call<{ activated: string[] }>('reconcile_payment_setup', {})
+export const getInvoices = () => call<Invoice[]>('get_invoices', {}, 'GET')
+
+export const getInvoicePdf = (invoice: string) => call<InvoicePdf>('get_invoice_pdf', { invoice })
+
+export const createInvoiceCheckout = (invoice: string, redirectUrl: string) =>
+  call<PaymentCheckout>('create_invoice_checkout', { invoice, redirect_url: redirectUrl })
+
+/** `status` is `paid` once the gateway captured the payment, else `pending`. */
+export const getCheckoutStatus = (reference: string) =>
+  call<{ status: 'paid' | 'pending' | string }>('get_checkout_status', { reference })
+
+/** `activated` is the number of cards that Central activated. */
+export const reconcilePaymentSetup = () => call<{ activated: number }>('reconcile_payment_setup', {})
 
 export const getMarketplaceApps = () => call<Marketplace>('get_marketplace_apps', {}, 'GET')
 
@@ -75,7 +87,7 @@ export const getTask = (taskId: string) => call<TaskStatus>('get_task', { task_i
 
 export const getDomains = () => call<Domains>('get_domains', {}, 'GET')
 
-export const getDomainDnsRecords = (domain: string) => call<{ records: DnsRecord[] }>('get_domain_dns_records', { domain })
+export const getDomainDnsRecords = (domain: string) => call<DnsRecords & { records: DnsRecord[] }>('get_domain_dns_records', { domain })
 
 export const addDomain = (domain: string) => call('add_domain', { domain })
 

@@ -4,7 +4,7 @@ from typing import Annotated, ClassVar
 from pilot.core.app import App
 from pilot.core.site import Site
 from pilot.integrations.marketplace import Marketplace
-from pilot.tasks import Arg, Task, on_cancel, on_failure, step
+from pilot.tasks import Arg, Task, on_cancel, on_failure, on_success, step
 
 
 @dataclass(kw_only=True)
@@ -16,27 +16,39 @@ class NewSiteTask(Task):
     db_type: str | None = None
     apps: list[str] = field(default_factory=list)
 
+    @property
+    def resource_keys(self) -> list[str]:
+        """Holds the new site and its hostname."""
+        return [self.get_site_resource_key(self.name), self.get_host_resource_key(self.name)]
+
     def run(self) -> None:
+        """Get missing apps and create the site."""
         self.require_production_privileges()
         self.fetch_missing_apps()
         self.reload_for_site_apps()
         self.create()
 
-    @step("reload", "Reload workers for the site's apps")
+    @step("reload", "Reload workers for the site's apps", icon="lucide-refresh-cw")
     def reload_for_site_apps(self) -> None:
         """Provisioning runs install-app, which enqueues jobs that import the
         site's apps. Always reload: an app already on the bench may still predate
         the running workers, having arrived through `pilot get-app`."""
-        self.bench.reload_workers()
+        self.bench.reload_workers(raises=True)
 
     @on_failure
     @on_cancel
-    def remove_failed_site(self) -> dict | None:
-        """Cleanup drops the site without a backup, so it must never target a site that predates this task."""
-        return None if self.bench.site(self.name).exists else {"site": self.name}
+    def remove_failed_site(self) -> dict:
+        """The callback args that remove the failed site."""
+        return {"site": self.name}
 
-    @step("create", lambda self: f"Create site {self.name}")
+    @on_success
+    def release_site_creation(self) -> dict:
+        """The callback args that release the site creation."""
+        return {"site": self.name}
+
+    @step("create", "Create site", icon="lucide-package-plus")
     def create(self) -> None:
+        """Create the site."""
         Site.provision(
             self.bench,
             self.name,

@@ -12,7 +12,7 @@ Apps that publish nothing continue to work. Pilot builds their assets on the ser
 4. The workflow deletes the files of older commits, as the [retention inputs](#keep-or-delete-old-assets) set.
 5. When Pilot installs or updates the app, it downloads the archive for the checked-out commit, checks the checksum, and puts the files in place.
 
-The archive holds `<app>/public/dist`, each declared SPA, and the files the build writes that git ignores under `<app>/public` and `<app>/www`, such as a generated CSS file. Its manifest also holds the app's entries of `assets.json` and `assets-rtl.json`, and Pilot merges them in place of the app's old entries. The framework app `frappe` uses the same workflow. An app that has no `package.json` and no `*.bundle.*` files publishes an empty archive, so that benches do not build it.
+The archive holds `<app>/public/dist`, each declared SPA, and the files the build writes that git ignores under `<app>/public` and `<app>/www`, such as a generated CSS file. Its manifest also holds the app's entries of `assets.json` and `assets-rtl.json`, and Pilot merges them in place of the app's old entries. The framework app `frappe` uses the same workflow. Its archive also holds the Studio editor, the islands that desk draws, such as charts, and the page islands of Frappe's own pages. A bench where no other app has Frappe UI pages uses the page islands as they are; otherwise Pilot builds every app's page islands after the download. An app that exports Studio apps (`studio/<name>/`) also publishes their build, `<app>/public/app_builds`. Frappe builds them in Python, so for such an app the workflow also installs Frappe's Python package, without `mysqlclient`. When an archive does not hold them, Pilot builds them after the download with Frappe's Studio editor. Before a server build of such an app, Pilot installs the JS dependencies of the editor, which a prebuilt Frappe does not have. An app that has no `package.json` and no `*.bundle.*` files publishes an empty archive, so that benches do not build it.
 
 The release `assets-<branch>` is a pre-release that holds files only. It is not a version release of the app. Do not edit it.
 
@@ -90,6 +90,7 @@ Set inputs under `with:` in the job.
 
 | Input | Default | Use |
 |---|---|---|
+| `ref` | The pushed commit | The commit to build. Set this input when the workflow makes a commit after the push and must build that commit, for example a release workflow that commits a version bump. |
 | `keep-untagged` | `30` | The number of newest untagged commits that keep their assets. At least 1. |
 | `keep-tagged` | `0` | The number of newest tagged commits that keep their assets. `0` keeps all of them. |
 | `frappe-branch` | From the branch | The Frappe branch to build against. A `version-NN` or `version-NN-hotfix` branch builds against `version-NN`, and all other branches build against `develop`. Set this input when the branch name does not tell the Frappe branch, for example for a `main` branch that benches run on a stable Frappe: `frappe-branch: ${{ github.ref_name == 'main' && 'version-16' || 'develop' }}`. |
@@ -127,21 +128,22 @@ When you tag a commit after its push, its files stay from then on, if the workfl
 
 | Operation | Prebuilt assets |
 |---|---|
-| Install an app (`pilot get-app`, Admin) | Yes |
+| Install an app (`pilot get-app`, Admin) | Yes. `pilot get-app --skip-assets` skips all asset setup. |
+| Initialize a bench (`pilot init`, framework app) | Yes. With `--skip-frontend` it still downloads, but builds from source when no archive is published. |
 | Update the bench or an app | Yes |
 | Switch an app's branch | Yes |
-| Create a site when an app has no built assets yet | Yes |
+| Create a site when an app has no built assets yet | Yes, but `pilot new-site --skip-assets` skips it. |
 | `pilot build` | Yes |
 | `pilot build --force` | No, always builds |
 | Admin **Build assets** for a site or the bench | No, always builds |
 
-Pilot also builds on the server when the app has local changes in git, because the published files do not include those changes. Files that the asset build itself writes do not count as local changes: each declared `out_dir` and `index_html_path`, and any `components.d.ts` that Vue generates. A build that changes other tracked files, such as `yarn.lock`, makes the app build on the server from then on, so keep the build from changing them.
+Pilot also builds on the server when the app has local changes in git, because the published files do not include those changes. Files that the asset build itself writes do not count as local changes: each declared `out_dir` and `index_html_path`, and any `components.d.ts` that Vue generates. A build that changes other tracked files, such as `yarn.lock`, makes the app build on the server from then on, so keep the build from changing them. When a server build fails, Pilot records the content hash of each lockfile that the build's own installs changed or created, in `.git/pilot-failed-build-lockfiles.json` of the app. A recorded lockfile does not count as a local change while its content stays the same, so a failed build does not rule out prebuilt assets for the next build. Pilot does not change the files. An edit to a recorded lockfile counts again.
 
 ## Download Results
 
 | Result | Pilot does |
 |---|---|
-| No archive for the commit | Builds on the server. The log shows `No prebuilt assets for <app> at <commit>`. |
+| No archive for the commit | Builds on the server, unless `pilot new-site --skip-assets` was passed. The log shows `No prebuilt assets for <app> at <commit>`. |
 | The download fails | Builds on the server. The log shows the reason. |
 | The archive matches its checksum and its commit | Replaces each published path whole, so files that the new build removed do not stay. |
 | The checksum, the commit, or a path in the archive is wrong | Stops with an error and keeps the current files. A wrong archive is not hidden behind a build. |
@@ -155,7 +157,7 @@ git clone https://github.com/frappe/pilot
 pilot/scripts/build-app-assets.sh <app checkout> <frappe branch> <output dir>
 ```
 
-It needs git, Python 3.11 or later, Node.js 24, and yarn. It writes the archive and its checksum to the output directory.
+It needs git, Python 3.11 or later, and Node.js 24. An app with Studio apps also needs uv, which the script installs into `~/.local` when it is missing. It installs JS dependencies with the same rules as Pilot on a server. See [JS dependencies](production.md#js-dependencies). When yarn or pnpm is missing, it installs the tool into `~/.local`. It writes the archive and its checksum to the output directory.
 
 ## Troubleshooting
 

@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pilot.core.bench.admin_domain import ProductionAdminDomain
 from pilot.core.bench.telemetry import apply_credential as apply_telemetry_credential
+from pilot.core.site.login import origin
 from pilot.exceptions import BenchError
 
 if TYPE_CHECKING:
     from pilot.core.bench import Bench
+    from pilot.managers.processes.base import ManagedProcessManager
 
 
 class ProductionSetup:
@@ -35,6 +37,7 @@ class ProductionSetup:
         self._admin_domain = ProductionAdminDomain(bench, bench.config.admin.domain)
 
     def run(self, on_progress: Callable[[str], None] = lambda message: None) -> None:
+        """Check the inputs, then set up the production deployment."""
         self._require_linux()
         self._check_sudo_available()
         self._resolve_target()
@@ -44,26 +47,26 @@ class ProductionSetup:
         try:
             self.bench.config.validate()
             old_pm = self._installed_manager()
+            # The new manager's configuration must build before the old manager stops the bench.
+            self._target_manager().check_config()
             self._write_dns_multitenancy()
+            # Free the old manager's ports before the new one binds them: systemd binds
+            # the admin socket during setup, before the workload starts.
+            self._migrate_from(old_pm, on_progress)
             pm = self.bench.config.production.process_manager
             if pm == "systemd":
                 self._setup_systemd()
             else:
                 self._setup_supervisor()
 
-            # Free the old manager's ports before the new one binds them.
-            self._migrate_from(old_pm, on_progress)
             self._start_workload()
             self.bench.setup_nginx(on_progress=on_progress)
             self._setup_letsencrypt_if_needed()
 
             self._build_admin_for_production()
 
-            # Both shippers present the same credential, so it is fetched once here
-            # rather than by whichever of them happens to run first.
             apply_telemetry_credential(self.bench, on_progress=on_progress)
             self._setup_monitoring()
-            self._setup_log_shipping()
             self._persist_production_state()
         except BaseException:
             # A later step failed but the new admin route is already live at the
@@ -73,6 +76,7 @@ class ProductionSetup:
 
         # The switch is committed; free the old hostname at the provider.
         self._release_previous_admin_domain()
+        self.bench.configure_site_embeds()
         self._report_summary(on_progress)
 
     def _resolve_target(self) -> None:
@@ -117,15 +121,28 @@ class ProductionSetup:
                 "A contact email is required with --tls for Let's Encrypt. Pass --letsencrypt-email <email>, or set letsencrypt.email in common_config.toml."
             )
 
+    def _target_manager(self) -> "ManagedProcessManager":
+        """The process manager for this bench."""
+        from pilot.managers.processes.local import ProcessManager
+
+        return cast("ManagedProcessManager", ProcessManager.for_bench(self.bench))
+
     def _installed_manager(self) -> str | None:
-        """Return the process manager already deployed on disk, if any."""
+        """Return the process manager that runs the bench, else the one deployed on disk.
+        A switch that failed halfway leaves both configured, and the running one must be torn down."""
         from pilot.managers.processes.supervisor import SupervisorProcessManager
         from pilot.managers.processes.systemd import SystemdProcessManager
 
-        if SystemdProcessManager(self.bench).is_configured():
-            return "systemd"
-        if SupervisorProcessManager(self.bench).is_configured():
-            return "supervisor"
+        managers = {
+            "systemd": SystemdProcessManager(self.bench),
+            "supervisor": SupervisorProcessManager(self.bench),
+        }
+        for name, manager in managers.items():
+            if manager.is_running():
+                return name
+        for name, manager in managers.items():
+            if manager.is_configured():
+                return name
         return None
 
     def _migrate_from(self, old_pm: str | None, on_progress: Callable[[str], None]) -> None:
@@ -144,6 +161,7 @@ class ProductionSetup:
             SystemdProcessManager(self.bench).remove_units()
 
     def _setup_monitoring(self) -> None:
+        """Install the monitoring, storage and uptime timers."""
         from pilot.core.server.monitoring_config import MonitorConfigurator
         from pilot.core.site.storage.systemd import SiteStorageConfigurator
         from pilot.core.site.uptime_monitoring_config import UptimeMonitorConfigurator
@@ -152,32 +170,9 @@ class ProductionSetup:
         monitor.install()
         monitor.setup()
 
-        uptime = UptimeMonitorConfigurator(self.bench)
-        uptime.install()
-        uptime.setup()
+        UptimeMonitorConfigurator(self.bench).setup()
 
         SiteStorageConfigurator().install()
-
-    def _setup_log_shipping(self) -> None:
-        """Install Fluent Bit as a systemd service, if this bench has a Datum credential."""
-        from pilot.managers.fluentbit import LogsConfigurator
-
-        telemetry = self.bench.config.telemetry
-        if not telemetry.is_shipping_logs:
-            return
-
-        configurator = LogsConfigurator(self.bench)
-        try:
-            configurator.setup()
-            configurator.install(telemetry)
-        except BenchError as exc:
-            # Debian and Ubuntu do not package fluent-bit; shipping logs must not block a deploy.
-            print(
-                f"Warning: logs are not shipped: {str(exc).rstrip('.')}. Sites and metrics are unaffected. "
-                "Install fluent-bit (https://docs.fluentbit.io/manual/installation/linux), then run "
-                "'pilot setup telemetry'.",
-                file=sys.stderr,
-            )
 
     def _persist_production_state(self) -> None:
         """Write the production state to bench.toml LAST, so the switcher never
@@ -198,9 +193,10 @@ class ProductionSetup:
                 common.letsencrypt.email = self._email_arg
 
     def _require_linux(self) -> None:
-        from pilot.managers.platform import is_linux
+        """Exit unless the host runs Linux."""
+        from pilot.managers.platform import HostPlatform
 
-        if not is_linux():
+        if not HostPlatform().is_linux:
             print(
                 "Error: pilot setup production only runs on Linux servers.\nOn macOS, use 'pilot start' for local development.",
                 file=sys.stderr,
@@ -212,11 +208,15 @@ class ProductionSetup:
         The installer's scoped nginx/certbot grants are enough and need no tty;
         only fall back to a password prompt when they are absent."""
         from pilot.managers.nginx import NginxManager
-        from pilot.managers.platform import has_passwordless_sudo, is_root, which
+        from pilot.managers.platform import HostPlatform
 
-        if is_root() or has_passwordless_sudo() or NginxManager(self.bench).has_passwordless_sudo:
+        if (
+            HostPlatform().is_root
+            or HostPlatform().has_passwordless_sudo
+            or NginxManager(self.bench).has_passwordless_sudo
+        ):
             return
-        if which("sudo") is None:
+        if HostPlatform().get_executable_path("sudo") is None:
             raise BenchError(
                 "sudo is required to deploy to production (nginx, certbot, systemd) but is not installed."
             )
@@ -228,15 +228,19 @@ class ProductionSetup:
             )
 
     def _check_admin_domain(self) -> None:
+        """Check that the admin domain is free."""
         self._admin_domain.check()
 
     def _register_admin_domain(self) -> None:
+        """Register the admin domain route."""
         self._admin_domain.register()
 
     def _rollback_admin_domain(self) -> None:
+        """Undo the admin domain registration."""
         self._admin_domain.rollback()
 
     def _release_previous_admin_domain(self) -> None:
+        """Release the previous admin domain."""
         self._admin_domain.release_previous()
 
     def _persist(self, updates: dict) -> None:
@@ -250,6 +254,7 @@ class ProductionSetup:
             data.get("production", {}).pop("nginx", None)
 
     def _write_dns_multitenancy(self) -> None:
+        """Turn on DNS multitenancy in the common site config."""
         from pilot.config.common_site_config import update_common_site_config
 
         self.bench.sites_path.mkdir(parents=True, exist_ok=True)
@@ -257,6 +262,7 @@ class ProductionSetup:
             config["dns_multitenant"] = 1
 
     def _setup_supervisor(self) -> None:
+        """Install supervisor and its bench config."""
         import subprocess
 
         from pilot.managers.packages import get_package_manager
@@ -273,6 +279,7 @@ class ProductionSetup:
         manager.reload_manager_config()
 
     def _setup_systemd(self) -> None:
+        """Write and install the systemd units."""
         from pilot.managers.processes.systemd import SystemdProcessManager
 
         manager = SystemdProcessManager(self.bench)
@@ -288,6 +295,7 @@ class ProductionSetup:
         ProcessManager.for_bench(self.bench).start()
 
     def _setup_letsencrypt_if_needed(self) -> None:
+        """Issue certificates when a public domain needs them."""
         from pilot.managers.letsencrypt import is_letsencrypt_required
 
         self._enable_public_site_tls()
@@ -305,21 +313,24 @@ class ProductionSetup:
             )
 
     def _enable_public_site_tls(self) -> None:
+        """Turn on SSL for the public site domains when the Admin uses TLS."""
         if not self.bench.config.admin.tls:
             return
 
-        from pilot.managers.letsencrypt import public_domains
+        from pilot.managers.letsencrypt import local_public_domains
 
         for site in self.bench.sites():
-            if not site.config.ssl and public_domains(site.config):
+            if not site.config.ssl and local_public_domains(site.config):
                 site.set_ssl(True)
 
     def _build_admin_for_production(self) -> None:
+        """Build the Admin frontend."""
         from admin.backend.frontend import ensure_admin_frontend
 
         ensure_admin_frontend()
 
     def _report_summary(self, on_progress: Callable[[str], None]) -> None:
+        """Report the sites and the Admin URL."""
         from pilot.managers.nginx import NginxManager
 
         nginx_manager = NginxManager(self.bench)
@@ -329,9 +340,7 @@ class ProductionSetup:
             if site.config.ssl and nginx_manager.has_cert(site.config):
                 on_progress(f"  https://{site.config.name}")
             else:
-                http_port = self.bench.config.nginx.http_port
-                port_suffix = "" if http_port == 80 else f":{http_port}"
-                on_progress(f"  http://{site.config.name}{port_suffix}")
+                on_progress(f"  {origin('http', site.config.name, self.bench.config.nginx.http_port)}")
         admin_https = self.bench.config.admin.tls and nginx_manager.has_admin_cert
         scheme = "https" if admin_https else "http"
         on_progress(f"Admin:\n  {scheme}://{self.bench.config.admin.domain}")

@@ -24,7 +24,7 @@ def _app(tmp_path: Path) -> SimpleNamespace:
     subprocess.run(["git", "init", "-q", str(path)], check=True)
     subprocess.run(["git", "-C", str(path), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c"], check=True)
     commit = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    return SimpleNamespace(path=path, installed_hash=commit, config=SimpleNamespace(name="myapp"))
+    return SimpleNamespace(path=path, installed_hash=commit, module_name="myapp", config=SimpleNamespace(name="myapp"))
 
 
 def _publish(directory: Path, app, manifest: dict | None = None, checksum: str | None = None) -> None:
@@ -36,7 +36,9 @@ def _publish(directory: Path, app, manifest: dict | None = None, checksum: str |
         files = {
             "manifest.json": json.dumps(manifest),
             "myapp/public/dist/js/new.bundle.BBBBBBBB.js": "new",
+            "myapp/public/dist/island/dashboard.ABCD1234.js": "island",
             "myapp/www/x.html": "<html>",
+            "myapp/public/app_builds/portal/index.js": "portal",
         }
         for member, content in files.items():
             data = content.encode()
@@ -54,7 +56,7 @@ def release(tmp_path: Path, monkeypatch):
     handler = functools.partial(SimpleHTTPRequestHandler, directory=str(directory))
     handler.log_message = lambda *args: None
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     monkeypatch.setattr(PrebuiltAssets, "release_url", f"http://127.0.0.1:{server.server_port}")
     yield directory
     server.shutdown()
@@ -69,6 +71,19 @@ def test_published_assets_replace_the_old_build(tmp_path: Path, release: Path) -
     dist = app.path / "myapp" / "public" / "dist" / "js"
     assert [path.name for path in dist.iterdir()] == ["new.bundle.BBBBBBBB.js"]
     assert (app.path / "myapp" / "www" / "x.html").read_text() == "<html>"
+
+
+@pytest.mark.parametrize("has_studio_apps", [False, True])
+def test_the_archive_tells_whether_it_has_the_studio_apps(tmp_path: Path, release: Path, has_studio_apps: bool) -> None:
+    app = _app(tmp_path)
+    paths = ["myapp/public/dist", *(["myapp/public/app_builds"] if has_studio_apps else [])]
+    _publish(release, app, manifest={"app": "myapp", "commit": app.installed_hash, "paths": paths})
+    prebuilt = PrebuiltAssets(app)
+
+    assert prebuilt.install() is True
+
+    assert prebuilt.has_studio_apps is has_studio_apps
+    assert (app.path / "myapp" / "public" / "app_builds").is_dir() is has_studio_apps
 
 
 def test_no_assets_for_this_commit_means_build(tmp_path: Path, release: Path) -> None:
@@ -161,32 +176,65 @@ def test_merging_an_app_s_entries_drops_its_stale_keys(tmp_path: Path) -> None:
     }
 
 
-def test_a_frappe_archive_keeps_the_bench_s_page_islands(tmp_path: Path, release: Path) -> None:
-    """Frappe builds every app's page islands into its own dist; the archive cannot hold them."""
+def _frappe_with_islands(tmp_path: Path, release: Path, other_app_has_islands: bool) -> SimpleNamespace:
+    """A frappe archive with Frappe's own page island, on a bench whose islands include crm's."""
     app = _app(tmp_path)
     app.config.name = "frappe"
+    app.module_name = "frappe"
+    other_app = SimpleNamespace(module_name="crm", has_page_islands=other_app_has_islands)
+    app.bench = SimpleNamespace(apps=lambda: [app, other_app])
     islands = app.path / "frappe" / "public" / "dist" / "page-island"
     islands.mkdir(parents=True)
     (islands / "crm.page.board.js").write_text("crm island")
     name = f"frappe-{app.installed_hash}.tar.gz"
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        manifest = {"app": "frappe", "commit": app.installed_hash, "paths": ["frappe/public/dist"]}
+        manifest = {
+            "app": "frappe",
+            "commit": app.installed_hash,
+            "paths": ["frappe/public/dist"],
+            "assets.json": {
+                "desk.bundle.js": "/assets/frappe/dist/js/desk.bundle.CCCCCCCC.js",
+                "frappe.page.setup.js": "/assets/frappe/dist/page-island/setup.js",
+            },
+        }
         for member, content in {
             "manifest.json": json.dumps(manifest),
             "frappe/public/dist/js/desk.bundle.CCCCCCCC.js": "desk",
-            "frappe/public/dist/page-island/stale.js": "from CI",
+            "frappe/public/dist/page-island/setup.js": "frappe island",
         }.items():
             info = tarfile.TarInfo(member)
             info.size = len(content)
             archive.addfile(info, io.BytesIO(content.encode()))
     (release / name).write_bytes(buffer.getvalue())
     (release / f"{name}.sha256").write_text(f"{hashlib.sha256(buffer.getvalue()).hexdigest()}  {name}\n")
+    return app
 
-    assert PrebuiltAssets(app).install() is True
 
+def test_a_frappe_archive_keeps_the_bench_s_page_islands_for_other_apps(tmp_path: Path, release: Path) -> None:
+    """Frappe builds every app's page islands into one dist; the bench rebuilds them after."""
+    app = _frappe_with_islands(tmp_path, release, other_app_has_islands=True)
+    prebuilt = PrebuiltAssets(app)
+
+    assert prebuilt.install() is True
+
+    islands = app.path / "frappe" / "public" / "dist" / "page-island"
     assert sorted(path.name for path in islands.iterdir()) == ["crm.page.board.js"]
     assert (app.path / "frappe" / "public" / "dist" / "js" / "desk.bundle.CCCCCCCC.js").exists()
+    assert prebuilt.has_page_islands is False
+    assert prebuilt.asset_maps == {"assets.json": {"desk.bundle.js": "/assets/frappe/dist/js/desk.bundle.CCCCCCCC.js"}}
+
+
+def test_a_frappe_archive_s_page_islands_serve_a_bench_with_only_frappe_pages(tmp_path: Path, release: Path) -> None:
+    app = _frappe_with_islands(tmp_path, release, other_app_has_islands=False)
+    prebuilt = PrebuiltAssets(app)
+
+    assert prebuilt.install() is True
+
+    islands = app.path / "frappe" / "public" / "dist" / "page-island"
+    assert sorted(path.name for path in islands.iterdir()) == ["setup.js"]
+    assert prebuilt.has_page_islands is True
+    assert "frappe.page.setup.js" in prebuilt.asset_maps["assets.json"]
 
 
 def test_replacing_frappe_s_entries_keeps_page_island_entries(tmp_path: Path) -> None:
@@ -202,3 +250,37 @@ def test_replacing_frappe_s_entries_keeps_page_island_entries(tmp_path: Path) ->
     )
 
     assert json.loads(assets_json.read_text()) == {"desk.bundle.js": "/assets/frappe/dist/js/new.js", **island}
+
+
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        ("/assets/myapp/dist/js/missing.js", "missing file"),
+        ("/assets/myapp/app_builds/portal/index.js", "missing file"),
+        ("/assets/myapp/../www/x.html", "invalid URL"),
+    ],
+)
+def test_invalid_asset_urls_leave_the_current_build_in_place(
+    tmp_path: Path, release: Path, url: str, message: str
+) -> None:
+    app = _app(tmp_path)
+    _publish(release, app, _manifest(app, **{"assets.json": {"desk.bundle.js": url}}))
+
+    with pytest.raises(BenchError, match=message):
+        PrebuiltAssets(app).install()
+
+    dist = app.path / "myapp" / "public" / "dist" / "js"
+    assert [path.name for path in dist.iterdir()] == ["old.bundle.AAAAAAAA.js"]
+    assert not (app.path / "myapp" / "www" / "x.html").exists()
+
+
+def test_prebuilt_assets_use_the_python_module_name(tmp_path: Path, release: Path) -> None:
+    app = _app(tmp_path)
+    app.config.name = "my-app-checkout"
+    _publish(
+        release,
+        app,
+        _manifest(app, **{"assets.json": {"bundle": "/assets/myapp/dist/js/new.bundle.BBBBBBBB.js"}}),
+    )
+
+    assert PrebuiltAssets(app).install()

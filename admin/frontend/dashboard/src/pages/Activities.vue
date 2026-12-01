@@ -1,15 +1,25 @@
 <script setup lang="ts">
-import { Button, Combobox, Dialog, Dropdown, ErrorMessage, Tooltip } from 'frappe-ui'
+import {
+  Button,
+  Combobox,
+  DateTimePicker,
+  Dialog,
+  Dropdown,
+  ErrorMessage,
+  Tooltip,
+} from 'frappe-ui'
 import { computed, onMounted, ref, watch } from 'vue'
 import { type RouteLocationRaw, useRoute, useRouter } from 'vue-router'
 
 import ListSkeleton from '@/components/common/ListSkeleton.vue'
 import Table from '@/components/common/Table.vue'
 
-import { useActivities } from '@/composables/activities/useActivities'
+import { auditApi } from '@/api/audit'
+import { activityFilterParams, useActivities } from '@/composables/activities/useActivities'
 import { useSites } from '@/composables/sites/useSites'
 import type { AuditEntry } from '@/types/audit'
-import { commandLabel, fmtDateTime } from '@/utils/taskFormat'
+import { activityLabel, activityTypeIcon, activityTypeMeta } from '@/utils/activity'
+import { fmtDateTime } from '@/utils/taskFormat'
 import { relativeTime } from '@/utils/time'
 
 interface Props {
@@ -18,37 +28,6 @@ interface Props {
 
 const props = defineProps<Props>()
 
-const typeMetaMap: Record<string, { icon: string; bg: string }> = {
-  backup: { icon: 'lucide-database', bg: 'bg-surface-blue-2 text-ink-blue-7' },
-  app: { icon: 'lucide-package', bg: 'bg-surface-purple-2 text-ink-purple-7' },
-  ssh_key: { icon: 'lucide-key', bg: 'bg-surface-gray-2 text-ink-gray-7' },
-  git: { icon: 'lucide-git-branch', bg: 'bg-surface-gray-2 text-ink-gray-7' },
-  task: { icon: 'lucide-list-checks', bg: 'bg-surface-blue-2 text-ink-blue-7' },
-  bypass_patch: { icon: 'lucide-wrench', bg: 'bg-surface-red-2 text-ink-red-7' },
-}
-const defaultTypeMeta = {
-  icon: 'lucide-activity',
-  bg: 'bg-surface-gray-2 text-ink-gray-7',
-}
-
-const activityTypeMeta = (entry: AuditEntry) => {
-  const meta = typeMetaMap[entry.type] || defaultTypeMeta
-
-  // backup icon : failed must show red else green
-  if (entry.type === 'backup' && entry.event !== 'download' && entry.event !== 'delete') {
-    return {
-      icon: meta.icon,
-      bg:
-        entry.status === 'failed'
-          ? 'bg-surface-red-2 text-ink-red-7'
-          : 'bg-surface-green-2 text-ink-green-7',
-    }
-  }
-  return meta
-}
-
-const activityTypeIcon = (type: string) => (typeMetaMap[type] || defaultTypeMeta).icon
-
 const typeLabels: Record<string, string> = {
   backup: 'Backup',
   app: 'App',
@@ -56,6 +35,7 @@ const typeLabels: Record<string, string> = {
   git: 'Git',
   task: 'Task',
   bypass_patch: 'Patch',
+  console_script: 'Console',
 }
 const activityTypeOptions = [
   { label: 'All types', value: '', icon: 'lucide-layout-grid' },
@@ -65,30 +45,6 @@ const activityTypeOptions = [
     icon: activityTypeIcon(value),
   })),
 ]
-
-const activityLabel = (entry: AuditEntry) => {
-  const site = entry.site ? ` on ${entry.site}` : ''
-  switch (entry.type) {
-    case 'backup':
-      if (entry.event === 'download') return `Backup file downloaded${site}`
-      if (entry.event === 'delete') return `Backup deleted${site}`
-      return `Backup ${entry.status === 'failed' ? 'failed' : 'completed'}${site}`
-    case 'app':
-      return `App ${entry.app} ${entry.event}${site}`
-    case 'ssh_key':
-      return entry.event === 'added' ? 'SSH key added' : 'SSH key removed'
-    case 'git':
-      return entry.event === 'connected'
-        ? `Connected ${entry.provider} account${entry.username ? ` (${entry.username})` : ''}`
-        : 'Git account disconnected'
-    case 'task':
-      return `Queued ${commandLabel(entry.command || 'task')}`
-    case 'bypass_patch':
-      return `Bypassed patch${site}`
-    default:
-      return entry.event ? `${entry.type} ${entry.event}` : entry.type
-  }
-}
 
 const activityResourceLabel = (entry: AuditEntry) => {
   if (entry.site) return entry.site
@@ -180,6 +136,12 @@ const activityTable = computed(() => ({
 }))
 
 const typeFilter = ref('')
+const sinceFilter = ref('')
+const untilFilter = ref('')
+
+// DateTimePicker emits local 'YYYY-MM-DD HH:mm:ss'; the API wants an ISO time with an offset.
+const toIsoTime = (value: string) =>
+  value ? new Date(value.replace(' ', 'T')).toISOString() : undefined
 
 const siteFilter = computed(
   () => props.siteName || (typeof route.query.site === 'string' ? route.query.site : ''),
@@ -192,9 +154,13 @@ const siteFilterModel = computed({
 const currentFilters = computed(() => ({
   type: typeFilter.value || undefined,
   site: siteFilter.value || undefined,
+  since: toIsoTime(sinceFilter.value),
+  until: toIsoTime(untilFilter.value),
 }))
 
 const reload = () => load(currentFilters.value)
+
+const exportUrl = computed(() => auditApi.exportUrl(activityFilterParams(currentFilters.value)))
 
 watch(siteFilter, reload)
 onMounted(reload)
@@ -208,10 +174,11 @@ onMounted(() => {
     <div class="flex flex-wrap items-center gap-3 shrink-0">
       <Combobox
         v-model="typeFilter"
-        class="w-48"
+        class="w-40"
         :options="activityTypeOptions"
         @update:modelValue="reload"
       />
+
       <Combobox
         v-if="!siteName"
         v-model="siteFilterModel"
@@ -219,12 +186,39 @@ onMounted(() => {
         :options="siteOptions"
         placeholder="All sites"
       />
-      <Button :loading icon-left="lucide-refresh-cw" class="md:ml-auto" @click="reload">
-        Refresh
-      </Button>
+
+      <DateTimePicker
+        v-model="sinceFilter"
+        class="w-46"
+        placeholder="From"
+        clearable
+        @update:modelValue="reload"
+      >
+        <template #prefix><span class="size-4 text-ink-gray-5 lucide-calendar" /></template>
+      </DateTimePicker>
+
+      <DateTimePicker
+        v-model="untilFilter"
+        class="w-46"
+        placeholder="To"
+        clearable
+        @update:modelValue="reload"
+      >
+        <template #prefix><span class="size-4 text-ink-gray-5 lucide-calendar" /></template>
+      </DateTimePicker>
+
+      <Button
+        :loading
+        icon="lucide-refresh-cw"
+        tooltip="Refresh"
+        class="md:ml-auto"
+        @click="reload"
+      />
+
+      <Button :href="exportUrl" icon="lucide-download" tooltip="Download" />
     </div>
 
-    <ListSkeleton v-if="loading" class="first:mt-4" />
+    <ListSkeleton v-if="loading && !activities.length" class="first:mt-4" />
 
     <ErrorMessage :message="'error'" v-else-if="error" class="mt-4" />
 
@@ -238,7 +232,7 @@ onMounted(() => {
             <span class="size-3.5" :class="activityTypeMeta(row.entry).icon" />
           </span>
 
-          <span class="font-medium text-sm">{{ row.activity }}</span>
+          <span class="text-base-medium">{{ row.activity }}</span>
         </template>
 
         <template #time="{ row }">
@@ -270,7 +264,8 @@ onMounted(() => {
       </div>
 
       <div class="flex flex-col items-center gap-1">
-        <p class="font-semibold text-ink-gray-8 text-sm">No activity yet</p>
+        <p class="text-ink-gray-8 text-base-semibold">No activity yet</p>
+
         <p class="max-w-xs text-ink-gray-5 text-p-sm text-center">
           Actions like logins, backups, and app changes will show up here once they happen.
         </p>
@@ -280,7 +275,7 @@ onMounted(() => {
 
   <Dialog v-model="showDetail" title="Activity details" size="md">
     <div class="space-y-2 max-h-96 overflow-y-auto">
-      <div v-for="d in detailEntries" :key="d.key" class="flex gap-3 text-p-sm">
+      <div v-for="d in detailEntries" :key="d.key" class="flex gap-3 text-p-base">
         <span class="w-28 shrink-0 text-ink-gray-5 capitalize">{{ d.key.replace(/_/g, ' ') }}</span>
         <span class="text-ink-gray-8 break-all">{{ d.value }}</span>
       </div>

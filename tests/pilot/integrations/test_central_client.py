@@ -118,6 +118,8 @@ def test_forward_unwraps_message_and_targets_method_path() -> None:
         )
 
     assert result == {"currency": "INR"}
+    # Cloudflare refuses urllib's default User-Agent before the call reaches Central.
+    assert captured["headers"]["User-agent"] == "pilot"
     assert captured["url"] == "https://central.test/api/method/central.billing.api.billing_api.change_plan"
     assert captured["method"] == "POST"
     assert json.loads(captured["body"]) == {"plan": "biz"}
@@ -168,6 +170,23 @@ def test_notify_central_sends_the_event_as_centrals_event_type() -> None:
     }
 
 
+def test_notify_central_names_the_reference_doctype_when_given() -> None:
+    _stage_credentials("https://central.test", "tok-9")
+    captured: dict = {}
+
+    def fake_urlopen(request, timeout=None):
+        captured["body"] = json.loads(request.data.decode())
+        return _FakeResponse({"message": {"created": True}})
+
+    with patch("pilot.integrations.central.client.urllib.request.urlopen", side_effect=fake_urlopen):
+        CentralClient().notify_central(
+            "site_unavailable", "Health check failed", reference_name="a.test", reference_doctype="Site"
+        )
+
+    assert captured["body"]["reference_doctype"] == "Site"
+    assert captured["body"]["reference_name"] == "a.test"
+
+
 def test_a_non_json_response_is_wrapped() -> None:
     _stage_credentials("https://central.test", "tok")
 
@@ -188,14 +207,17 @@ def test_a_non_json_response_is_wrapped() -> None:
         CentralClient().forward("central.api.pilot.heartbeat", "GET")
 
 
-def _app_client(bench_root: Path):
+def _app_client(bench_root: Path, central: bool = True):
     from admin.backend.app import create_app
     from admin.backend.internal.session import Session
+    from pilot.config.common import CommonConfig
 
     bench_root.mkdir(parents=True, exist_ok=True)
     (bench_root / "bench.toml").write_text(
         BenchConfig.from_flat(bench_root.name, {"admin_enabled": True, "admin_password": "secret"}).dumps()
     )
+    with CommonConfig.open(bench_root.parent) as common:
+        common.central.enabled = central
     app = create_app(bench_root)
     app.config["TESTING"] = True
     client = app.test_client()
@@ -219,6 +241,27 @@ def test_proxy_forwards_allowlisted_billing_method(tmp_path: Path) -> None:
     assert forward.call_args.args[1] == "GET"
 
 
+def test_proxy_answers_at_once_on_a_server_without_central(tmp_path: Path) -> None:
+    from admin.backend.api.v1.sites.central import NOT_CONNECTED_MESSAGE
+
+    client = _app_client(tmp_path / "bench", central=False)
+    with patch("admin.backend.api.v1.sites.central.CentralClient.forward") as forward:
+        response = client.get(
+            "/api/v1/sites/s1.localhost/central/central.billing.api.billing_api.get_billing_summary"
+        )
+
+    assert response.status_code == 503
+    assert response.get_json()["error"]["message"] == NOT_CONNECTED_MESSAGE
+    forward.assert_not_called()
+
+
+def test_cloud_settings_matches_the_not_connected_message() -> None:
+    from admin.backend.api.v1.sites.central import NOT_CONNECTED_MESSAGE
+
+    request_ts = Path(__file__).parents[3] / "admin/frontend/cloud-sdk/src/request.ts"
+    assert f"'{NOT_CONNECTED_MESSAGE}'" in request_ts.read_text()
+
+
 def test_proxy_forwards_a_team_identity_token_request(tmp_path: Path) -> None:
     client = _app_client(tmp_path / "bench")
     method = "central.api.pilot.get_team_identity_token"
@@ -230,6 +273,48 @@ def test_proxy_forwards_a_team_identity_token_request(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     forward.assert_called_once_with(method, "POST", body)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "central.api.email_oauth.get_active_providers",
+        "central.api.email_oauth.start",
+        "central.api.email_oauth.relay_token",
+    ],
+)
+def test_proxy_forwards_the_mailbox_connect_calls(tmp_path: Path, method: str) -> None:
+    client = _app_client(tmp_path / "bench")
+    body = {"provider": "microsoft", "state": "s1"}
+    with patch(
+        "admin.backend.api.v1.sites.central.CentralClient.forward", return_value={"ok": True}
+    ) as forward:
+        response = client.post(f"/api/v1/sites/s1.localhost/central/{method}", json=body)
+
+    assert response.status_code == 200
+    forward.assert_called_once_with(method, "POST", body)
+
+
+@pytest.mark.parametrize("providers", [["microsoft", "yandex"], []])
+def test_proxy_returns_the_active_providers_list(tmp_path: Path, providers: list[str]) -> None:
+    client = _app_client(tmp_path / "bench")
+    method = "central.api.email_oauth.get_active_providers"
+    with patch("admin.backend.api.v1.sites.central.CentralClient.forward", return_value=providers) as forward:
+        response = client.post(f"/api/v1/sites/s1.localhost/central/{method}", json={})
+
+    assert response.status_code == 200
+    assert response.get_json() == providers
+    forward.assert_called_once_with(method, "POST", {})
+
+
+def test_proxy_rejects_the_mailbox_callback(tmp_path: Path) -> None:
+    # the browser goes to Central's callback directly; a site never calls it
+    client = _app_client(tmp_path / "bench")
+    with patch("admin.backend.api.v1.sites.central.CentralClient.forward") as forward:
+        response = client.get("/api/v1/sites/s1.localhost/central/central.api.email_oauth.callback")
+
+    assert response.status_code == 403
+    forward.assert_not_called()
 
 
 def test_proxy_rejects_non_allowlisted_method(tmp_path: Path) -> None:
@@ -248,7 +333,14 @@ def test_account_url_returns_the_endpoint_from_metadata(tmp_path: Path) -> None:
     response = client.get("/api/v1/sites/s1.localhost/account-url")
 
     assert response.status_code == 200
-    assert response.get_json() == {"url": "https://central.test"}
+    assert response.get_json() == {
+        "url": "https://central.test",
+        "billing": "https://central.test/dashboard/billing",
+        "invoices": "https://central.test/dashboard/billing/invoices",
+        "change_plan": "https://central.test/dashboard/servers?pilot=vm-1&action=resize",
+        "server": "https://central.test/api/method/central.api.sso.open_bench?pilot=vm-1",
+        "end_subscription": "https://central.test/dashboard/servers?pilot=vm-1&action=terminate",
+    }
 
 
 def test_account_url_requires_a_staged_credential(tmp_path: Path) -> None:
@@ -302,7 +394,24 @@ def test_rejection_without_a_message_falls_back_to_the_status() -> None:
     ):
         CentralClient().forward("central.billing.api.billing_api.save_billing_profile", "POST", {})
 
-    assert "HTTP 403" in str(excinfo.value)
+    assert str(excinfo.value) == "Frappe Cloud returned HTTP 403."
+    assert excinfo.value.status_code == 403
+
+
+def test_a_plain_text_rejection_keeps_its_body() -> None:
+    """A block in front of Central, such as Cloudflare's, must name itself, not read as a bare 403."""
+    _stage_credentials("https://central.test", "tok")
+
+    with (
+        patch(
+            "pilot.integrations.central.client.urllib.request.urlopen",
+            side_effect=_http_error(403, b"error code: 1010\n"),
+        ),
+        pytest.raises(CentralClientError) as excinfo,
+    ):
+        CentralClient().forward("central.billing.api.billing_api.get_billing_summary", "GET")
+
+    assert str(excinfo.value) == "Frappe Cloud returned HTTP 403: error code: 1010"
     assert excinfo.value.status_code == 403
 
 
@@ -352,3 +461,70 @@ def test_proxy_still_reports_an_outage_as_unreachable(tmp_path: Path) -> None:
 
     assert response.status_code == 502
     assert response.get_json()["error"]["code"] == "central_unreachable"
+
+
+@pytest.mark.parametrize(
+    "method, command, fields",
+    [
+        (
+            "save_billing_profile",
+            "frappe.integrations.frappe_providers.cloud_settings.save_billing_profile",
+            {"legal_name": "Acme"},
+        ),
+        (
+            "confirm_payment_method",
+            "frappe.integrations.frappe_providers.cloud_settings.confirm_payment_method",
+            {"payment_method": "pm-1"},
+        ),
+        ("save_billing_profile", "frappe.client.delete", {"legal_name": "Acme"}),
+    ],
+)
+def test_proxy_body_cannot_override_the_allowlisted_method(tmp_path: Path, method, command, fields) -> None:
+    client = _app_client(tmp_path / "bench")
+    _stage_credentials("https://central.test", "tok")
+    method_path = f"central.billing.api.billing_api.{method}"
+
+    with patch(
+        "pilot.integrations.central.client.urllib.request.urlopen",
+        return_value=_FakeResponse({"message": {"saved": True}}),
+    ) as urlopen:
+        response = client.post(
+            f"/api/v1/sites/s1.localhost/central/{method_path}",
+            json={"cmd": command, **fields},
+        )
+
+    assert response.status_code == 200
+    request = urlopen.call_args.args[0]
+    assert request.full_url == f"https://central.test/api/method/{method_path}"
+    assert json.loads(request.data) == fields
+
+
+@pytest.mark.parametrize("body", [[], ["cmd"], "not an object", 42, True])
+def test_proxy_rejects_non_object_body(tmp_path: Path, body) -> None:
+    client = _app_client(tmp_path / "bench")
+    with patch("admin.backend.api.v1.sites.central.CentralClient.forward", return_value={}) as forward:
+        response = client.post(
+            "/api/v1/sites/s1.localhost/central/central.billing.api.billing_api.save_billing_profile",
+            json=body,
+        )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "malformed_body"
+    assert response.get_json()["error"]["message"] == "Request body must be a JSON object."
+    forward.assert_not_called()
+
+
+def test_each_call_is_recorded_for_the_monitor() -> None:
+    """The monitor counts these records and sends the counts to Datum."""
+    from pilot.config.monitor import get_central_request_log
+
+    _stage_credentials("https://central.test", "token")
+    refused = urllib.error.HTTPError("https://central.test", 503, "down", {}, io.BytesIO(b"{}"))
+    with (
+        patch("pilot.integrations.central.client.urllib.request.urlopen", side_effect=refused),
+        pytest.raises(CentralClientError),
+    ):
+        CentralClient().notify_central("site_down", "a.example.com is down")
+
+    [record] = get_central_request_log().read_newest_first()
+    assert (record["method"], record["result"]) == ("report_pilot_event", "failed")

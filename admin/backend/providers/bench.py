@@ -5,6 +5,7 @@ import socket
 from pathlib import Path
 
 from pilot.config import BenchConfig
+from pilot.config.common import CommonConfig
 
 
 class BenchProvider:
@@ -16,6 +17,7 @@ class BenchProvider:
 
     @property
     def site_count(self) -> int:
+        """The number of sites."""
         sites_dir = self._bench_dir / "sites"
         if not sites_dir.is_dir():
             return 0
@@ -23,6 +25,7 @@ class BenchProvider:
 
     @property
     def is_production(self) -> bool:
+        """Whether the bench runs in production."""
         try:
             return BenchConfig.read(self._bench_dir, validate=False).production.enabled
         except Exception:
@@ -66,10 +69,7 @@ class BenchProvider:
 
     def is_wizard_ready(self, domain: str, scheme: str = "http") -> bool:
         """Whether a production bench's wizard answers at its admin domain."""
-        try:
-            port = int(BenchConfig.read_raw(self._bench_dir).get("nginx", {}).get("http_port", 80))
-        except Exception:
-            port = 80
+        port = CommonConfig.read(Path(self._bench_dir).parent).nginx.http_port
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         try:
@@ -83,6 +83,7 @@ class BenchProvider:
 
     @staticmethod
     def is_port_open(port: int) -> bool:
+        """Whether something listens on the local port."""
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                 return True

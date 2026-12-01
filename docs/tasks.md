@@ -20,8 +20,6 @@ task_id = GetAndInstallAppTask.queue(
 )
 ```
 
-Use `queue_submission()` when the caller needs to know whether an idempotent submission created a new task.
-
 ## Task Shape
 
 ```python
@@ -42,35 +40,125 @@ class ExampleTask(Task):
         self.bench.site(self.site).migrate()
 
     @on_success
-    def refresh_site(self) -> dict:
-        return {"site": self.site}
+    def reload_workers(self) -> dict:
+        return {"web_only": True}
 
     @on_failure
-    def reload_task_list(self) -> dict:
-        return {}
+    def disable_site_ssl(self) -> dict:
+        return {"site": self.site}
 ```
 
 `command` is the stable task name stored in task records. Constructor fields are validated before submission.
 
-Class flags tune runtime behavior: `audit_on_queue`, `is_cancellable_while_running`, and `is_listed`. Set `is_listed = False` on frequent polling tasks to keep them out of task listings (`TaskReader.list_tasks` and `GET /api/v1/tasks`, which honors a positive integer `limit` parameter, default 50); unlisted tasks stay readable by task id.
+Class flags tune runtime behavior: `audit_on_queue`, `is_cancellable_while_running`, and `is_listed`. Set `is_listed = False` on frequent polling tasks to keep them out of task listings (`TaskReader.list_tasks` and `GET /api/v1/tasks`, which honors a positive integer `limit` parameter, default 50); unlisted tasks stay readable by task id. Pilot keeps every finished listed task; it keeps only the newest 100 finished unlisted tasks.
+
+## Deadlines and recovery
+
+`timeout_seconds` sets a task's total execution budget. It defaults to one hour. Submission saves the budget in task metadata. Queue wait does not count. The worker uses a monotonic deadline while it runs and restores the remaining budget from `started_at` when it adopts a task after a restart. Tasks queued before budgets were recorded use 24 hours. Invalid deadline metadata produces a worker log error; process ownership and dead-process recovery still run.
+
+On expiry, the worker stops verified task processes, including descendants that started their own sessions. It records `failed` with `task_timeout` and runs the failure callback before claiming more work. An uncertain process identity keeps the queue blocked for manual recovery. A timeout does not undo database writes, restore deleted data, or cancel a service operation already accepted by systemd. Review the output before retrying a destructive operation. These deadlines apply to queued tasks; direct CLI calls to core methods do not use the task worker.
+
+Callbacks run in separate processes with a 20-minute limit. This allows the default lite worker drain to finish. A callback timeout stops its verified descendants. Callback failures appear in the task output. A failed or cancelled migration pauses for Retry or Restore; an interrupted restore can resume from its saved checkpoints. If only the final worker restart failed, Retry queues `complete-migration` without running completed site migrations again. Migration details include this task's retained log as **Finish update**.
+
+Replayed callbacks save their process identity before they can change state. After a worker crash, the next worker stops that callback and its verified descendants before replaying cleanup. If a process record is corrupt, recovery checks for a live wrapper or replay callback before clearing the finished task. A live process with unverified ownership blocks the queue for manual recovery. An interrupted `retrying` transition returns to Needs attention, so Retry and Restore remain available.
+
+Site creation records its owning task under a per-site lock. Failure cleanup takes the same lock and deletes a partial site only when its owner matches the task. Cancelling queued creation does not delete a site created later by another task or the CLI. Successful creation releases its ownership record. Old tasks without an ownership record preserve partial sites for manual recovery.
+
+Retry enables maintenance mode again before resuming an update. The operation keeps the original maintenance settings and restores them after a successful completion or recovery.
+
+The limits below are conservative safety limits, not expected operation times. Large backup, restore, and migration tasks have a 24-hour budget because their cost depends on the database and files. Queued tasks can always be cancelled. The last column describes cancellation after a task starts.
+
+| Task | Execution budget | Running cancellation |
+| --- | --- | --- |
+| `backup-site` | 24 hours | Yes |
+| `build` | 1 hour | Yes |
+| `bypass-patch` | 5 minutes | Yes |
+| `change-admin-domain` | 1 hour | No |
+| `clear-cache` | 5 minutes | Yes |
+| `complete-migration` | 1 hour | Yes |
+| `delete-backup` | 1 hour | Yes |
+| `drop-site` | 24 hours | No |
+| `fetch-all-app-updates` | 5 minutes | Yes |
+| `get-and-install-app` | 1 hour | No |
+| `get-app` | 1 hour | Yes |
+| `install-app` | 1 hour | No |
+| `migrate` | 24 hours | Yes |
+| `migration-backup` | 24 hours | Yes |
+| `new-app` | 1 hour | No |
+| `new-site` | 1 hour | Yes |
+| `new-site-from-backup` | 24 hours | Yes |
+| `refresh-bench-storage` | 15 minutes | Yes |
+| `refresh-storage-usage` | 5 minutes | Yes |
+| `reinstall-site` | 24 hours | No |
+| `relocate-renamed-blobs` | 24 hours | Yes |
+| `remove-app` | 1 hour | Yes |
+| `rename-site` | 1 hour | No |
+| `restart-database` | 1 hour | No |
+| `restart-services` | 1 hour | Yes |
+| `restore-site` | 24 hours | No |
+| `retry-update` | 5 minutes | Yes |
+| `revert-apps` | 24 hours | Yes |
+| `revert-migration` | 5 minutes | Yes |
+| `revert-site` | 24 hours | Yes |
+| `set-innodb-buffer-pool-size` | 5 minutes | No |
+| `set-mariadb-configuration` | 5 minutes | No |
+| `set-mariadb-memory-share` | 5 minutes | No |
+| `set-max-database-connections` | 5 minutes | No |
+| `set-performance-schema` | 5 minutes | No |
+| `setup-letsencrypt` | 1 hour | Yes |
+| `setup-nginx` | 1 hour | Yes |
+| `switch-branch` | 1 hour | No |
+| `switch-lite-mode` | 1 hour | Yes |
+| `uninstall-app` | 1 hour | No |
+| `update` | 24 hours | Yes |
+| `update-cli` | 1 hour | Yes |
+| `wizard-setup` | 1 hour | Yes |
+
+### Other timeout layers
+
+| Layer | Limit | Meaning |
+| --- | --- | --- |
+| Worker database startup wait | 120 seconds | Only initialized benches wait. After the wait, queued tasks run even if the database is unavailable. |
+| User cancellation | 3 seconds, then SIGKILL | Stops verified descendants; process identity checks can prevent an unsafe kill. |
+| Unreadable process scan | 60 seconds | Scan errors get a grace period. Restarting the worker restarts this grace period. |
+| Systemd workload restart | Largest selected process stop budget + 90 seconds | A default lite worker has 690 seconds to stop, so its restart allows 780 seconds. |
+| Supervisor shutdown | 900 seconds | Some individual control subprocesses rely on the outer task deadline. |
+| Domain provider command | 30 seconds | Per provider invocation. |
+| Git revision probe / branch switch | 30 / 300 seconds | Clone and other fetch paths rely on the outer task deadline. |
+| Remote backup API / download read | 30 / 300 seconds | Download reads have an idle limit, not a total transfer deadline. |
+| Backup File index | 300 seconds | The `frappe execute` call after an offsite backup with files. A timeout skips the index, not the backup. |
+| Prebuilt asset download read | 60 seconds | Per socket operation; the task deadline bounds total work. |
+| Site login / app enable or disable | 30 / 110 seconds | These can run directly in Admin requests rather than as queued tasks. |
+
+Frappe install, migration, backup, restore, package installation, asset builds, and certificate commands do not all have their own total subprocess limit. The task execution budget bounds them when they run through the queue.
 
 ## Steps
 
 Use `@step("key", "Label")` around meaningful phases. Step output is parsed by the task runner and exposed to the Admin UI.
 
+Core code that a task calls takes an optional `on_step` callback for its own phases, and the task passes `self.step`. For example, `App.install` marks the download, dependency, Python package, and asset phases. A step ends when the next step starts.
+
+`GET /sites/<name>/tasks/<task_id>` adds `steps`, `activity`, `percent`, and `error` to an app task. `activity` is the latest output line of the running step, and `percent` is the value of a progress bar in that line, such as Frappe's `Updating DocTypes` bar. `error` is the last output line of a failed task. Cloud Settings shows these on its progress card.
+
 Call `self.step_failed()` only when a task handles an error internally and still needs to mark the active step as failed.
 
 ## Callbacks
 
-`@on_success`, `@on_failure`, and `@on_cancel` take no arguments. The decorated method returns callback args, and the method name becomes the operation with underscores converted to hyphens.
+`@on_success`, `@on_failure`, and `@on_cancel` take no arguments. The decorated method returns callback args, and the method name becomes the operation with underscores converted to hyphens. The operation must exist in `CallbackOperations.operations` (`pilot/internal/tasks/callbacks.py`); the decorator raises `ValueError` for any other name when the task class is defined.
 
 Return `None` to skip a callback for that task instance.
 
-Explicit callbacks passed to `queue()` override callbacks declared on the task.
+Explicit callbacks passed to `queue()` override callbacks declared on the task. They are checked against the same operations at queue time.
+
+A callback can run more than once. If its process stops before the wrapper removes `callbacks.json`, for example on a host restart, an out-of-memory kill, or a worker crash during a replayed callback, recovery runs the callback again from the start. Write each operation so that repeating it is safe.
 
 ## Idempotency
 
-Use `idempotency_key` when duplicate submissions should return the same task. Use `resource_key` when only one active task should own a resource.
+Use `idempotency_key` when duplicate submissions should return the same task.
+
+## Resource keys
+
+A task declares the resources it holds while queued or running in its `resource_keys` property. `Task.queue()` refuses the task with `TaskConflictError` while another active task holds one of them. Build site and hostname keys with `get_site_resource_key()` and `get_host_resource_key()`; set `static_resource_keys` for fixed keys such as `"database-server"`. Pass `resource_key=` to `queue()` only to replace the task's own keys, as a migration chain does with its operation's keys.
 
 Required submit-only args can be named in `required_submit_args` when the runner needs a value that is not a dataclass constructor field.
 
@@ -117,18 +205,18 @@ For example, an admin API route:
 task_id = WizardSetupTask.queue(bench)
 ```
 
-`Task.queue()` in `pilot/tasks/base.py:65-81` does almost nothing itself — it forwards to `bench.tasks`, which is a `pilot.tasks.base.TaskRunner` (the facade), which forwards again to the real engine:
+`Task.queue()` in `pilot/tasks/base.py` builds the task to read its callbacks and resource keys, then forwards to `bench.tasks`, which is a `pilot.tasks.base.TaskRunner` (the facade), which forwards again to the real engine:
 
 ```python
 # pilot/tasks/base.py
 @classmethod
 def queue(cls, bench, callbacks=None, idempotency_key=None, resource_key=None, **args) -> str:
-    callbacks = cls._queue_callbacks(bench, args, callbacks)
+    task = cls.get_queued_task(bench, args)
     return bench.tasks.run_task(
         cls,
-        callbacks=callbacks,
+        callbacks=task.get_callbacks(callbacks),
         idempotency_key=idempotency_key,
-        resource_key=resource_key,
+        resource_key=task.resource_keys if resource_key is None else resource_key,
         **args,
     )
 ```
@@ -140,7 +228,7 @@ Two facades deep, no real work yet — just arg-filtering. The real engine is `p
 `pilot/internal/tasks/runner.py` + `payload.py`:
 
 ```python
-# internal/tasks/runner.py TaskRunner.submit()
+# internal/tasks/runner.py TaskRunner.run()
 payload = self._payloads.build(command, args, callbacks)
 self._store.create_queued(payload.metadata, payload.private_files, resource_key=resource_key)
 ```

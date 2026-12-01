@@ -10,6 +10,7 @@ admin/backend/api/v1/
   setup/     first-run and database setup
   settings/  bench config read/write/apply
   sites/     site apps, backups, domains, login, config, storage
+  site_templates.py  saved app selections for new sites
   apps.py    bench app inventory and actions
   tasks.py   task list, logs, events, control
   logs.py    log access
@@ -61,13 +62,21 @@ Task-starting endpoints should return:
 
 `GET /git/branches?repo=...` runs local `git ls-remote --heads`, so Git must be available on the Pilot host. It returns all remote branch names and puts the remote default first.
 
+### Git Connection Through Central
+
+On a Central-managed host, `GET /git/connection` also returns `central`: whether Central offers its GitHub App, and the granted repositories of each account. The host stores no GitHub token. It asks Central for a read-only token per repository and caches it in memory until about 10 minutes before expiry.
+
+- `POST /git/connection-attempts` with `{"return_url": ...}` returns the Central `url` where a user picks repositories. Central then sends the browser back to `return_url`.
+- A Central grant replaces a stored personal access token. `PUT /git/connection` answers 409 `github_app_connected` while the grant is active.
+- `DELETE /git/connection` removes the grant on Central, then the local record.
+
 ### Site Apps
 
-`GET /sites/<name>/apps` returns the apps in use on the site, disabled ones excluded, plus `can_disable` for whether this bench's Frappe supports disabling at all.
+`GET /sites/<name>/apps` returns the apps in use on the site, disabled ones excluded, plus `can_disable` for whether this bench's Frappe supports disabling at all. Each app has `is_marketplace` when its repository is the one the registry lists; the registry's links and metadata apply only then, so a fork keeps its own. An app the site lists but the bench does not have, for example after a restore from another bench, has `missing: true`. Uninstalling such an app removes it from the site's installed apps only.
 
 Two app operations answer inline instead of returning a task id, because both are flag flips on data that never left the site:
 
-- `DELETE /sites/<name>/apps/<app>?mode=disable` returns `{"app": ..., "disabled": true}`. Without the parameter the route queues an uninstall as before.
+- `DELETE /sites/<name>/apps/<app>?mode=disable` returns `{"app": ..., "disabled": true}`. Without the parameter the route queues an uninstall. When no site uses the app any more, the uninstall also removes it from the bench; `remove_from_bench=false` keeps it there. The dashboard sends `remove_from_bench=false`.
 - `POST /sites/<name>/apps` for an app the site only has disabled returns `{"app": ..., "enabled": true}`. It falls through to the install queue when a required app has to be installed first.
 
 ### Site Detail And Login
@@ -76,9 +85,15 @@ Every `/sites/<name>/...` route accepts the site's directory name or any hostnam
 
 `GET /sites/<name>` includes `url` and `tls`. The route policy supplies the public scheme for both values.
 
+`GET /sites` and `GET /sites/<name>` include `primary_domain`: the host of the site's `host_name` when it is one of the site's domains, otherwise the directory name.
+
+`GET /site-templates` returns `{"templates": [{"name", "apps"}]}`, the app selections saved in the bench's `config/site-templates.json`. `PUT /site-templates/<name>` takes `{"apps": [...]}` and adds the template, or replaces the one with the same name ignoring case; an invalid name or app list returns 422 `invalid_site_template`. `DELETE /site-templates/<name>` removes it. `POST /sites` takes no template: the dashboard sends the apps the user ended up with. These routes need a bench session.
+
 `DELETE /sites/<name>` queues `drop-site`. Frappe takes a full backup before the drop; pass `?no_backup=1` to skip it on large sites you do not need to keep.
 
-`GET /sites/<name>/domains` returns one row for each hostname. Each row has `domain`, `is_site`, `is_primary`, `public_scheme`, and `tls`.
+`GET /sites/<name>/domains` returns one row for each hostname. Each row has `domain`, `is_site`, `is_primary`, `public_scheme`, and `tls`. For a hostname that this host serves directly, `tls` is true only when the certificate covers it. The response also has `certificate_email_required`: true when the site uses TLS, the bench is in production, and no Let's Encrypt email is set. It also has `certificate_pending`: true while a `setup-letsencrypt` task for the bench is queued or running. The Admin shows "Certificate pending" on rows without TLS and reads the list again until it is false.
+
+`POST /sites/<name>/domains` takes `{"domain": "..."}` and optional `email` and `primary` fields. Set `primary` to `true` to attach the domain and make it primary without moving the site directory. Repeating that request reuses the attached domain and queues configuration again. The email is saved as the Let's Encrypt account email before certificates are issued; an invalid one returns `422` with `{"needs_email": true}`. Without any email, the domain is attached and served over HTTP until an email is set.
 
 `POST /sites/<name>/login` returns `{"url": ...}` plus an optional `hint` when the URL's host does not resolve on the server - the UI surfaces it so the user knows to add a hosts entry or use a `*.localhost` name.
 
@@ -86,21 +101,36 @@ The login signs in the user the token names. A token whose `sub` is an email sig
 
 ### Site To Central
 
-A site calls Central through `GET` or `POST /sites/<name>/central/<method>`. Pilot forwards the call with this host's Pilot credential, so Central knows the server and its team. Pilot forwards only these methods and refuses others with `403`:
+A site calls Central through `GET` or `POST /sites/<name>/central/<method>`. Pilot forwards the call with this host's Pilot credential, so Central knows the server and its team. Pilot removes the reserved `cmd` field from the request body so it cannot override the method in the URL. Pilot forwards only these methods and refuses others with `403`:
 
 | Method | Use |
 |---|---|
 | `central.api.pilot.heartbeat` | Check that the site reaches Central |
 | `central.api.pilot.get_team_identity_token` | Get a 5-minute token that proves the team to an outside service. Send `{"audience": "<service URL>"}`; the answer is `{"token": "..."}`. |
 | `central.billing.api.billing_api.*` | Billing calls from the site's Cloud Settings |
+| `central.api.email_oauth.get_active_providers` | List the providers a mailbox can connect with through Frappe Cloud right now. `POST` with no body; the answer is a list of provider keys, such as `["microsoft"]`. |
+| `central.api.email_oauth.start` | Start connecting a mailbox through Frappe Cloud's OAuth app. `POST` `{"provider", "state", "code_challenge", "return_url"}`; the answer is `{"authorize_url", "client_id", "scopes"}`. |
+| `central.api.email_oauth.relay_token` | Exchange a mailbox's sign-in code or refresh token at the provider with Frappe Cloud's app secret. `POST` `{"provider", "grant_type", ...}`; the answer is the provider's token response. |
+
+The provider sends the browser to Central's `central.api.email_oauth.callback` directly, not through Pilot, and Central sends it back to the site's `return_url`.
 
 ### Renaming And Domains
 
-`POST /sites/<name>/actions/rename` takes `{"new_name": "...", "keep_old_hostname": true}` and queues `rename-site`. The new name is validated the same way a new site's is, and both names are claimed as task resources so nothing can create or drop either while the site is moving between them. `keep_old_hostname` defaults to true and keeps the old hostname on the site, so open tabs and existing links keep working; pass false to release a pooled name a fleet reuses. `make_primary` defaults to false. Pass true to make the new name the site's `host_name`, so the links the site builds use it and its other domains redirect to it. A rename also replaces the site's `pilot_auth_token` with one scoped to the new name. See [Renaming without downtime](commands.md#renaming-without-downtime).
+`POST /sites/<name>/actions/rename` takes `{"new_name": "...", "keep_old_hostname": true}` and queues `rename-site`. The new name is validated the same way a new site's is, and both names are claimed as task resources so nothing can create or drop either while the site is moving between them. `keep_old_hostname` defaults to true and keeps the old hostname on the site, so open tabs and existing links keep working; pass false to release a pooled name a fleet reuses. `make_primary` defaults to false. Pass true to make the new name the site's `host_name`, so the links the site builds use it and its other domains redirect to it. The Central VM hostname of the site (`site-*`) also redirects to it, except `/api/method/ping`, which Central probes for readiness. A rename also replaces the site's `pilot_auth_token` with one scoped to the new name. See [Renaming without downtime](commands.md#renaming-without-downtime).
+
+`PATCH /settings` takes `{"letsencrypt": {"email": "ops@example.com"}}` to set the Let's Encrypt account email in `bench.toml`. An invalid address gets a 422 `invalid_settings`. It does not issue certificates.
+
+`GET /settings/common-site-config` returns `sites/common_site_config.json` without the keys Pilot writes itself (Redis and port settings, `workers`, `maintenance_mode`, mail and S3 settings, `default_site`, `dns_multitenant`); `GET /settings/common-site-config/managed-keys` lists them. Secret-like keys, such as `encryption_key`, are write-only here and in site configuration: they read back as `********`, and a patch can set or remove them. `PATCH` merges a JSON object into the file; a `null` value removes a key. A patch that names a managed or protected key, or sends `********` as a value, gets a 422 `protected_configuration`, and a damaged file gets a 422 `malformed_common_site_config` and is not rewritten. It needs a bench session.
 
 `POST /settings/admin-domain` takes `{"domain": "...", "tls": true|false}` (`tls` optional) and queues `change-admin-domain`, which registers the route with the domain provider, writes `bench.toml`, reissues the certificate when TLS is on, and republishes nginx. The previous hostname is released only once the switch has committed.
 
 Both operations re-point any matching `central.hostname_aliases` entry, so a VM hostname keeps reaching the thing it named. Every route that claims a hostname - creating a site, renaming one, moving the admin - also takes the task resource `host:<hostname>`, so two of them cannot run at once for the same name. That key is host-wide - benches share one nginx and one `/etc/letsencrypt` - so it conflicts with active tasks on every bench of the host, not only its own.
+
+### Site Code Editor
+
+The code editor routes serve two scopes. `/editor/*?app=<name>` opens an app folder. `/sites/<name>/editor/*` opens the site's own `sites/<name>/` folder, but never shows or changes `site_config.json`, `backups`, `private/backups`, `private/files`, `public/files`, `logs` or `locks` (`EditorScope.site_excluded`), and has no git: the editor hides source control and blame there. Both take `?base=<folder>` to open a folder below their root. `admin.backend.core.editor.scope.EditorScope` owns each scope's root, base, excluded paths and saved state. `enable_code_editor` turns both on or off. The pages are `/editor/<app>` and `/editor/site/<name>`.
+
+To embed the site editor, load `/_pilot/editor/site/<name>?base=<folder>` in an iframe on that site. The site's nginx serves the editor, the dashboard sign-in page (`/_pilot/login`) and only the `bootstrap`, `health`, `auth/session` and `/sites/<name>/editor/` API routes under `/_pilot`, and sends them to the Admin on loopback with `X-Forwarded-Prefix: /_pilot`. Without a session, the editor opens the sign-in page, which returns to the editor. Both pages follow the host page's theme: `data-theme="dark"` (Desk) or the `dark` class (frappe-ui apps). A sign-in there uses the Admin password and 2FA, but scripts on the site's pages share its origin, so the session is scoped `site_editor` to the site that answers to the host, opens only that site's editor, and lasts at most 3 hours. Its cookie is `pilot_sid` with `Path=/_pilot/`, so it never replaces the site's own `sid`. nginx sends Pilot only that cookie, as `sid`.
 
 ### Site Storage
 
@@ -110,9 +140,17 @@ Measuring means a `du` per site directory and one schema-size query, so the rout
 
 `POST /sites/<name>/actions/refresh-storage` queues `refresh-storage-usage` to measure again on demand. One report covers every site on the bench, so the task re-measures all of them and concurrent requests fold into one run.
 
+### Bench Storage
+
+`GET /storage` returns the root disk, the database breakdown and the bench folder breakdown. The database part comes from a few queries on each request; the size of the database data directory comes from the bench report, so no request walks the disk. The bench part is `logs/bench-storage.json` (`pilot.core.bench.storage`), or `null` before the first measure. `bench_task` is the `refresh-bench-storage` task that measures it now, with its status, if any.
+
+`GET /storage?refresh_if_stale=1` also queues that task when the report is missing or older than 10 minutes and no measure runs. The page sends it on every load and polls every 2 seconds while `bench_task` is set, so a measure that fails or never starts is queued again after it ends. `POST /storage/actions/refresh` queues the task on demand, or returns the task that already runs.
+
+The task scans the bench folder once with `DiskScan` (`pilot/internal/disk_scan.py`). It splits the folder into about 256 parts, runs `du -k` on 4 parts at a time, and keeps only the sizes the page shows. It never follows symlinks, and a folder it cannot read counts as empty. The bench total equals `du -sk` of the bench folder. Anything that no labeled part counts is listed under `others`. Four workers suit an IOPS-capped disk such as gp3; more workers only queue at the disk and take IOPS from the database.
+
 ### Backups And Restore
 
-Pilot writes backup runs to `sites/<site>/backups`. Frappe prunes `private/backups` on every backup and every hour, so Pilot keeps its runs out of that directory and its retention policy is the only pruner.
+Pilot writes backup runs to `sites/<site>/backups`. Frappe prunes `private/backups` on every backup and every hour, so Pilot keeps its runs out of that directory and its retention policy is the only pruner. `POST /sites/<name>/backups` returns `409` while another task owns the site, such as a restore, rename or drop.
 
 `POST /sites/<name>/actions/restore` queues `restore-site`. The body has `parts`, a list of `database`, `public`, `private`, and `config`, an optional `skip_failing_patches` boolean, and one source:
 
@@ -129,7 +167,11 @@ A remote source needs a bench session and an `https://` site. The Administrator 
 
 `POST /sites/<name>/actions/restore-upload` takes the same `parts` and `skip_failing_patches` (`"true"`) as multipart form fields, plus the files `database`, `public`, `private`, and `config` (the site config backup). nginx `client_max_body_size` limits the upload size.
 
-A restore puts the site in maintenance mode, restores only the chosen parts, and migrates it. It restores the files before the database. From a remote site or Frappe Cloud, the file archives and a MariaDB database stream into the site as they download, so they need no copy on disk. The site stays in maintenance mode for the download time. `skip_failing_patches` passes `--skip-failing` to the migration. It takes no backup of the site first. A database from another site brings that site's encryption key. The `config` part merges the source site config into this site, except the keys that belong to this site: `db_*`, `redis_*`, `pilot_*`, `atlas_*`, `rds_db`, `host_name`, `installed_apps`, `maintenance_mode`, and `pause_scheduler`. A config restored without its database keeps this site's `encryption_key`, so the passwords in this site's database stay readable. If a step fails, the site stays in maintenance mode. Restoring from another site needs a bench session; a site token can only restore its own backups.
+A restore puts the site in maintenance mode, restores only the chosen parts, and migrates it. It restores the files before the database. From a remote site or Frappe Cloud, the file archives and a MariaDB database stream into the site as they download, so they need no copy on disk. The site stays in maintenance mode for the download time. `skip_failing_patches` passes `--skip-failing` to the migration. It takes no backup of the site first. A database from another site brings that site's encryption key. The `config` part merges the source site config into this site, except the keys that belong to this site: `db_*`, `redis_*`, `pilot_*`, `atlas_*`, `rds_db`, `maintenance_mode`, `pause_scheduler`, `email_sender_name`, and the keys a site-scoped config change cannot set either, such as `host_name`, `domains`, `route`, `ssl`, `cert_name`, `backup_retention`, `installed_apps`, `cloud_server_url`, and `cloud_settings_embed_url`. A config restored without its database keeps this site's `encryption_key`, so the passwords in this site's database stay readable. If a step fails, the site stays in maintenance mode. Restoring from another site needs a bench session; a site token can only restore its own backups.
+
+#### Server access lock
+
+On a server that Central locks, such as an open free trial, a site token cannot change the site configuration (`PATCH /sites/<name>/configuration`), take a backup (`POST /sites/<name>/backups`), download a backup file, or get the download links of an offsite backup. A backup restores on another site, so a trial cannot take its data out. Pilot asks Central (`central.api.pilot.get_server_access`) on each such request. A locked server answers 403 `upgrade_required`. When Central does not answer, or a server that Central manages cannot read its credential, Pilot answers 503 `central_unavailable`. A bench session and a server without Central are never locked.
 
 #### Chunked uploads
 
@@ -175,6 +217,12 @@ The first three sections come from MariaDB's Performance Schema, so they are emp
 
 `?site=<name>` narrows every section to that site's schema; without it the report covers every user schema on the server, system schemas excluded. Only MariaDB implements it - other engines raise, and the route answers 422.
 
+### Live Metrics
+
+`GET /metrics` returns the host's current CPU, load, memory, and root disk readings from `psutil`, plus network and disk I/O rates measured as the delta since the previous call. The Analytics live view polls it every 10 seconds for its top bar and live charts, so it must stay cheap: no `du`, no database queries, nothing that can fail on file permissions. Directory and database sizes belong to `GET /storage` and `GET /sites/storage`.
+
+The live view loads `/metrics` and `/monitor/history` independently. If `/metrics` fails, the top bar shows the error and the application charts still refresh from `/monitor/history`.
+
 ### Setup
 
 Every `/setup/*` route needs a session, like the rest of the API. The Admin password is set when the bench is created (`pilot new`), so there is no unauthenticated window: a browser reaches the wizard through the `?sid=` link that `pilot start` prints, or by signing in with that password. `POST /benches` returns a `setup_link` token for the same purpose.
@@ -195,4 +243,4 @@ Do not parse task output in route handlers except through the task runner APIs.
 
 ## Adding Endpoints
 
-1. Place the route in the closest group. 2. Add a request/response model if the shape is not trivial. 3. Resolve the domain object and delegate. 4. Queue a task for long work. 5. Add backend tests for success and error behavior.
+1. Place the route in the closest group. 2. Add a request/response model if the shape is not trivial. 3. Resolve the domain object and delegate. 4. Queue a task for long work. 5. Add backend tests for success and error behavior. 6. Run `pilot admin api-reference` to update the [route reference](admin-api-reference.md). A test fails when it is out of date.

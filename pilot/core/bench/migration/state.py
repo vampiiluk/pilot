@@ -51,9 +51,10 @@ class BackingUp(MigrationState):
     name = "backing_up"
     label = "Backing up"
     starts_work = True
-    allowed = frozenset({"updating", "migrating", "needs_attention"})
+    allowed = frozenset({"updating", "migrating", "needs_attention", "stopped"})
 
     def next_step(self, operation: "MigrationOperation") -> ChainStep | None:
+        """Back up the next site, if any."""
         site = operation.next_backup_site()
         return ("migration-backup", {"site": site}) if site else None
 
@@ -62,9 +63,10 @@ class Updating(MigrationState):
     name = "updating"
     label = "Updating apps"
     starts_work = True
-    allowed = frozenset({"migrating", "needs_attention"})
+    allowed = frozenset({"migrating", "needs_attention", "stopped"})
 
     def next_step(self, operation: "MigrationOperation") -> ChainStep | None:
+        """Update the apps, unless done."""
         return None if operation.apps_updated else ("update", {})
 
 
@@ -72,24 +74,25 @@ class Migrating(MigrationState):
     name = "migrating"
     label = "Migrating"
     starts_work = True
-    allowed = frozenset({"completed", "needs_attention"})
+    allowed = frozenset({"completed", "needs_attention", "stopped"})
 
     def next_step(self, operation: "MigrationOperation") -> ChainStep | None:
+        """Migrate the next site, or complete when none is left."""
         site = operation.next_migrate_site()
-        return ("migrate", {"site": site}) if site else None
+        return ("migrate", {"site": site}) if site else ("complete-migration", {})
 
 
 class NeedsAttention(MigrationState):
     name = "needs_attention"
     label = "Needs attention"
     is_failure = True
-    allowed = frozenset({"retrying", "reverting_apps", "reverting_sites", "restarting"})
+    allowed = frozenset({"retrying", "reverting_apps", "reverting_sites", "restarting", "dismissed"})
 
 
 class Retrying(MigrationState):
     name = "retrying"
     label = "Retrying"
-    allowed = frozenset({"backing_up", "updating", "migrating"})
+    allowed = frozenset({"backing_up", "updating", "migrating", "needs_attention"})
 
 
 class RevertingApps(MigrationState):
@@ -99,6 +102,7 @@ class RevertingApps(MigrationState):
     allowed = frozenset({"reverting_sites", "restarting", "revert_failed"})
 
     def next_step(self, operation: "MigrationOperation") -> ChainStep | None:
+        """Revert the apps, unless done."""
         return None if operation.revert_checkpoints.get("apps") else ("revert-apps", {})
 
 
@@ -109,6 +113,7 @@ class RevertingSites(MigrationState):
     allowed = frozenset({"restarting", "revert_failed"})
 
     def next_step(self, operation: "MigrationOperation") -> ChainStep | None:
+        """Revert the next site, if any."""
         site = operation.next_revert_site()
         return ("revert-site", {"site": site}) if site else None
 
@@ -120,6 +125,7 @@ class Restarting(MigrationState):
     allowed = frozenset({"reverted", "revert_failed"})
 
     def next_step(self, operation: "MigrationOperation") -> ChainStep | None:
+        """Restart the services, unless done."""
         return None if operation.revert_checkpoints.get("restarted") else ("restart-services", {})
 
 
@@ -127,7 +133,7 @@ class RevertFailed(MigrationState):
     name = "revert_failed"
     label = "Revert failed"
     is_failure = True
-    allowed = frozenset({"reverting_apps", "reverting_sites", "restarting"})
+    allowed = frozenset({"reverting_apps", "reverting_sites", "restarting", "dismissed"})
 
 
 class Completed(MigrationState):
@@ -139,6 +145,22 @@ class Completed(MigrationState):
 class Reverted(MigrationState):
     name = "reverted"
     label = "Reverted"
+    is_terminal = True
+
+
+class Stopped(MigrationState):
+    """Stopped by the user while it took backups, before it changed any code or site."""
+
+    name = "stopped"
+    label = "Stopped"
+    is_terminal = True
+
+
+class Dismissed(MigrationState):
+    """Closed by the user from a failure without a recovery; kept as history."""
+
+    name = "dismissed"
+    label = "Dismissed"
     is_terminal = True
 
 
@@ -157,11 +179,14 @@ _STATES: dict[str, MigrationState] = {
         RevertFailed(),
         Completed(),
         Reverted(),
+        Dismissed(),
+        Stopped(),
     )
 }
 
 
 def get_state(name: str | MigrationState) -> MigrationState:
+    """The state with this name; raise for an unknown one."""
     key = name.name if isinstance(name, MigrationState) else name
     try:
         return _STATES[key]
@@ -170,6 +195,7 @@ def get_state(name: str | MigrationState) -> MigrationState:
 
 
 def validate_transition(current: str | MigrationState, target: str | MigrationState) -> None:
+    """Raise when the move from current to target is not allowed."""
     source = get_state(current)
     goal = get_state(target)
     if goal.name not in source.allowed:

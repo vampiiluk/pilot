@@ -11,6 +11,7 @@ pilot/
     bench/       bench config, inventory, runtime, production, audit
     site/        site apps, domains, backups, retention, rename, login
     app/         app repositories, dependencies, validation, revisions
+    workspace/   app repositories developed on their own bench (`pilot dev`)
     database/    database abstraction and engine selection
     adapters/    integrations with external implementations
   managers/      process, environment, database, nginx, cron, WAF helpers
@@ -21,11 +22,11 @@ pilot/
 
 admin/backend/
   api/v1/        Flask route groups
-  providers/     backend provider integrations
+  providers/     read models for the API: site/, database/, server/
 
 admin/frontend/dashboard/  Vue Admin UI
 admin/frontend/editor/     Vue code editor
-admin/frontend/in-app-embed/  Desk Cloud Settings IIFE (served at /embed/cloud-settings/)
+admin/frontend/in-app-embed/  Cloud Settings UI: Desk IIFE and SDK ES runtime (served at /embed/cloud-settings/)
 ```
 
 ## Install Modes
@@ -68,6 +69,8 @@ is checked only as far as `Class`.
 Every app must ship `pyproject.toml` with a `[tool.bench.frappe-dependencies]` table pinning the frappe versions it
 supports, and the declared ranges are compared against the versions actually installed.
 
+`Workspace` represents an app repository outside the benches directory. It finds or creates the bench that links the repository into `apps/`, and owns `pilot dev` setup and start. See [App Development](development.md).
+
 Database objects are created from `bench.db_type`. A bench uses one engine for its sites: `mariadb`, `postgres`, or `sqlite`.
 
 ## Control Flow
@@ -93,7 +96,7 @@ If a command or API route starts doing subprocess, filesystem, nginx, database, 
 
 ## State Layout
 
-Bench data lives under the fixed top-level benches directory returned by `pilot.utils.benches_dir()`.
+Bench data lives under the fixed top-level benches directory returned by `Server().benches_dir`.
 
 Inside a bench:
 
@@ -116,4 +119,4 @@ Domain provider binaries are wrapped by `pilot/core/adapters/domain_provider.py`
 
 Nginx, systemd, supervisor, Redis, Python environments, and databases are implemented by managers. Core objects use managers to keep system integration code away from command and API layers.
 
-Fluent Bit (`pilot/managers/fluentbit`) tails `benches/*/logs/*.log` only, not the per-site log mirror under `benches/*/sites/*/logs/`. Frappe copies every site-context line into both byte-for-byte, so tailing both would ship each line twice.
+Pilot sends no logs. Each call to Central writes one line to `system/logs/central-requests_<year>_<week>.jsonl`, and each app of a finished or failed update writes one line to `system/logs/updates_<year>_<week>.jsonl`. The telemetry thread of the monitor reads these records and sends the counts and the update lines to Datum. Beacon reads the alert rules, the `sites` service and the runbooks for these signals from `beacon/` in this repository. Change them in the same pull request as the signal that they read.

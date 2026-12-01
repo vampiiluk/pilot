@@ -14,14 +14,17 @@ if typing.TYPE_CHECKING:
 class ValidationCheck(typing.Protocol):
     """A single check run against a cloned app before it's installed."""
 
-    def run(self, app: "App") -> None: ...
+    def run(self, app: "App") -> None:
+        """Raise when the app fails the check."""
 
 
 def module_path(app: "App") -> Path:
+    """The app's Python module directory."""
     return app.path / app.module_name
 
 
 def python_files(app: "App") -> list[Path]:
+    """The Python files of the app that are not ignored."""
     ignored = IgnoredPaths(app)
     return [path for path in module_path(app).rglob("*.py") if not ignored.is_ignored(path)]
 
@@ -38,6 +41,7 @@ class IgnoredPaths:
         self.patterns = self._patterns(app)
 
     def is_ignored(self, path: Path) -> bool:
+        """Whether validation ignores the path."""
         return self.matches(path.relative_to(self.root).as_posix())
 
     def matches(self, relpath: str) -> bool:
@@ -46,6 +50,7 @@ class IgnoredPaths:
 
     @staticmethod
     def _patterns(app: "App") -> list[str]:
+        """The validation-ignore patterns; raise when they are invalid."""
         patterns = bench_table(app).get("validation-ignore", [])
         if not isinstance(patterns, list) or any(not isinstance(pattern, str) for pattern in patterns):
             raise AppValidationError(
@@ -86,3 +91,38 @@ def read_pyproject(app: "App") -> dict | None:
         raise AppValidationError(
             f"'{app.config.name}' has an invalid pyproject.toml: {exc}\nFix the TOML syntax."
         ) from exc
+
+
+def _find_env_python(env_path: Path | str | None) -> str | None:
+    """The Python in the environment, if any."""
+    if not env_path:
+        return None
+    env_dir = Path(env_path)
+    if not env_dir.is_absolute():
+        env_dir = env_dir.absolute()
+    for rel_path in ("bin/python", "bin/python3", "Scripts/python.exe"):
+        p = env_dir / rel_path
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def get_bench_python(app: "App | None" = None) -> str:
+    """Returns the path to the bench's Python binary, falling back to sys.executable."""
+    import sys
+
+    bench = getattr(app, "bench", None) if app is not None else None
+    if bench is not None:
+        env_bin = _find_env_python(getattr(bench, "env_path", None))
+        if env_bin:
+            return env_bin
+
+        candidate = getattr(bench, "python", None)
+        if candidate and not callable(candidate):
+            candidate_path = Path(candidate)
+            if not candidate_path.is_absolute():
+                candidate_path = candidate_path.absolute()
+            if candidate_path.is_file():
+                return str(candidate_path)
+
+    return sys.executable

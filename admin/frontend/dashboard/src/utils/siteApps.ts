@@ -11,16 +11,18 @@ export const isFrappeApp = (app: { repo?: string }) => {
   return Boolean(app.repo?.includes('github.com/frappe/'))
 }
 
-// The whole catalog is too much to scan while naming a site: Frappe's own apps
-// plus whatever is already cloned onto this bench, marketplace for the rest.
+export const getCommitUrl = (repo = '', commit = '') => {
+  const path = /github\.com[/:]([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(repo)?.[1]
+
+  return path && commit ? `https://github.com/${path}/commit/${commit}` : ''
+}
+
 export const buildSiteAppChoices = (
   registry: SiteAppChoice[] = [],
   benchApps: SiteAppChoice[] = [],
 ) => {
   const apps = new Map<string, SiteAppChoice>()
-  registry
-    .filter((app) => app.name !== 'frappe' && isFrappeApp(app))
-    .forEach((app) => apps.set(app.name, app))
+  registry.filter((app) => app.name !== 'frappe').forEach((app) => apps.set(app.name, app))
   benchApps
     // Bench-only apps carry no registry title, so this falls back to the folder
     // name - `insights` next to `ERPNext`. Same tidy-up the marketplace does.
@@ -34,4 +36,32 @@ export const buildSiteAppChoices = (
     (a, b) =>
       (b.stars ?? -1) - (a.stars ?? -1) || (a.title || a.name).localeCompare(b.title || b.name),
   )
+}
+
+export type SiteTemplateChoice = {
+  name: string
+  apps: string[]
+}
+
+/** A template's apps, split by whether the new-site dialog offers them. */
+export const resolveTemplateApps = (template: SiteTemplateChoice, choices: SiteAppChoice[]) => {
+  const offered = new Set(choices.map((app) => app.name))
+  const apps = template.apps.filter((app) => app !== 'frappe')
+  return {
+    apps: apps.filter((app) => offered.has(app)),
+    missing: apps.filter((app) => !offered.has(app)),
+  }
+}
+
+/** The template whose offered apps are exactly the selection, in any order. */
+export const findMatchingTemplate = <T extends SiteTemplateChoice>(
+  templates: T[],
+  choices: SiteAppChoice[],
+  selected: string[],
+) => {
+  const wanted = new Set(selected)
+  return templates.find((template) => {
+    const { apps } = resolveTemplateApps(template, choices)
+    return apps.length > 0 && apps.length === wanted.size && apps.every((app) => wanted.has(app))
+  })
 }

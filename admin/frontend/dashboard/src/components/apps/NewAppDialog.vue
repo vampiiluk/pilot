@@ -93,7 +93,7 @@ const submit = async () => {
 
 <template>
   <Dialog v-model="open" title="Create new app" size="md">
-    <form class="flex flex-col gap-3" @submit.prevent="submit">
+    <form class="flex flex-col gap-4" @submit.prevent="submit">
       <TextInput
         label="App name"
         v-model="name"
@@ -117,7 +117,7 @@ const submit = async () => {
       </div>
 
       <div class="flex gap-2">
-        <Select label="License" v-model="license" :options="licenseOptions" class="flex-1" />
+        <Select side="bottom" label="License" v-model="license" :options="licenseOptions" class="flex-1" />
         <TextInput label="Initial branch" v-model="branch" class="flex-1" />
       </div>
 

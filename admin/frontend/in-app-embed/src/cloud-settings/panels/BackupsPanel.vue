@@ -178,6 +178,7 @@ const menuOptions = (backup: Backup) => [
 
 <template>
   <Panel
+    skeleton="table"
     :title="__('Backups')"
     :description="__('Back up your site and download past backups.')"
     :loading="!backups && !error"

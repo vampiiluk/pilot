@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from flask import current_app, jsonify, request, url_for
 
+from admin.backend.api.requests import ApiRequest
 from admin.backend.api.responses import accepted_response, accepted_task_response, error_response
 from admin.backend.api.v1.sites import sites_bp
 from admin.backend.api.v1.sites.shared import (
@@ -19,7 +21,7 @@ from admin.backend.api.v1.sites.shared import (
 )
 from admin.backend.middleware import is_bench_scoped, require_scope
 from admin.backend.providers.apps import AppProvider
-from admin.backend.providers.sites import SiteProvider
+from admin.backend.providers.site.listing import SiteProvider
 from pilot.core.bench import Bench
 from pilot.exceptions import (
     BenchError,
@@ -36,17 +38,15 @@ from pilot.tasks.install_app import InstallAppTask
 from pilot.tasks.uninstall_app import UninstallAppTask
 
 if TYPE_CHECKING:
+    from admin.backend.api.v1.types.site_apps import SiteApp
     from pilot.core.app import App
-
-# frappe's CLI prints a traceback, so its reason arrives behind the exception class.
-_EXCEPTION_PREFIX = re.compile(r"^[\w.]+(?:Error|Exception): ")
-_COMMAND_FAILURE = re.compile(r"^Command '.+' (?:failed with exit code -?\d+|timed out)")
 
 
 @sites_bp.get("/<name>/apps")
 @require_scope(site_name)
 def site_apps(name: str):
-    bench_root = Path(current_app.config["BENCH_ROOT"])
+    """List the site's apps."""
+    bench_root = ApiRequest.get_bench_root()
     if not site_exists(bench_root, name):
         return site_not_found()
     try:
@@ -54,37 +54,47 @@ def site_apps(name: str):
     except Exception:
         return internal_error("Could not read site apps.")
 
+    bench = Bench(bench_root)
     provider = AppProvider(bench_root)
-    result = []
+    unfinished = set(bench.site(name).unfinished_installs)
+    result: list[SiteApp] = []
     for app_name in site.active_apps:
+        entry: SiteApp = {
+            "name": app_name,
+            "title": app_name,
+            "description": "",
+            "branch": "",
+            "commit": "",
+            "version": "",
+            "repo": "",
+            "install_unfinished": app_name in unfinished,
+        }
+        try:
+            app = bench.app(app_name)
+        except BenchError:
+            # Listed by the site, as after a restore from another bench, but not on this bench.
+            result.append({**entry, "missing": True})
+            continue
         try:
             info = provider.get_app(app_name)
-            result.append(
-                {
-                    "name": app_name,
-                    "title": info.title,
-                    "description": info.description,
-                    "branch": info.branch,
-                    "commit": info.current_commit,
-                    "version": info.installed_version,
-                    "repo": info.repo,
-                    "has_local_changes": info.has_local_changes,
-                }
-            )
-        except Exception:
-            result.append(
-                {
-                    "name": app_name,
-                    "title": app_name,
-                    "description": "",
-                    "branch": "",
-                    "commit": "",
-                    "version": "",
-                    "repo": "",
-                }
-            )
+            entry |= {
+                "title": info.title,
+                "description": info.description,
+                "branch": info.branch,
+                "commit": info.current_commit,
+                "version": info.installed_version,
+                "repo": info.repo,
+                "has_local_changes": info.has_local_changes,
+                # Registry links and metadata describe the listed repository, not a fork of it.
+                "is_marketplace": app.is_marketplace,
+                "follow_branch": app.config.follow_branch,
+            }
+        except (BenchError, OSError, ValueError, subprocess.SubprocessError) as error:
+            # An unreadable app keeps its row, with its name only.
+            current_app.logger.warning("Could not read details of app %s: %s", app_name, error)
+        result.append(entry)
 
-    return jsonify({"apps": result, "can_disable": Bench(bench_root).has_app_disabling})
+    return jsonify({"apps": result, "can_disable": bench.has_app_disabling})
 
 
 @sites_bp.get("/<name>/marketplace")
@@ -92,7 +102,7 @@ def site_apps(name: str):
 def site_marketplace(name: str):
     """The bench app catalog, read-only. Scoped to a site because the bench-wide
     /marketplace/apps needs a bench token, which a managed site does not hold."""
-    bench_root = Path(current_app.config["BENCH_ROOT"])
+    bench_root = ApiRequest.get_bench_root()
     if not site_exists(bench_root, name):
         return site_not_found()
     try:
@@ -109,7 +119,8 @@ def site_marketplace(name: str):
 @sites_bp.post("/<name>/apps")
 @require_scope(site_name)
 def install_site_app(name: str):
-    bench_root = Path(current_app.config["BENCH_ROOT"])
+    """Queue an app install on the site."""
+    bench_root = ApiRequest.get_bench_root()
     if not site_exists(bench_root, name):
         return site_not_found()
     requested, request_error = _requested_install()
@@ -164,8 +175,12 @@ def _frappe_reason(error: Exception, fallback: str) -> str:
     """The last line of a failed frappe command is its reason; the rest is plumbing.
     A command that printed nothing leaves only the wrapper line, which names the bench
     Python - the fallback says the same thing without the path."""
-    reason = _EXCEPTION_PREFIX.sub("", str(error).strip().rsplit("\n", 1)[-1].strip())
-    return fallback if not reason or _COMMAND_FAILURE.match(reason) else reason
+    reason = re.sub(r"^[\w.]+(?:Error|Exception): ", "", str(error).strip().rsplit("\n", 1)[-1].strip())
+    return (
+        fallback
+        if not reason or re.match(r"^Command '.+' (?:failed with exit code -?\d+|timed out)", reason)
+        else reason
+    )
 
 
 def _enable_disabled_app(bench: Bench, site: str, cloned: "App | None") -> str | None:
@@ -210,9 +225,9 @@ def _cloned_app(bench: Bench, app: str, repo: str) -> "App | None":
 
 @sites_bp.post("/<name>/actions/update-apps")
 @require_scope(site_name)
-def update_site_apps(name: str):  # noqa: C901
+def update_site_apps(name: str):
     """Update apps installed on this site through Pilot's safeguarded migration flow."""
-    bench_root = Path(current_app.config["BENCH_ROOT"])
+    bench_root = ApiRequest.get_bench_root()
     if not site_exists(bench_root, name):
         return site_not_found()
 
@@ -241,8 +256,6 @@ def update_site_apps(name: str):  # noqa: C901
     except MigrationConflictError:
         raise  # the app-wide handler answers 409 migration_conflict with its message
     except Exception as error:
-        if "operation" in locals():
-            migrations.delete(operation.id)
         return task_failure(error)
 
     return accepted_response(
@@ -252,6 +265,7 @@ def update_site_apps(name: str):  # noqa: C901
 
 
 def _requested_update_apps():
+    """The apps to update, or None when the body is invalid."""
     data = request.get_json(silent=True)
     if data is None:
         data = {}
@@ -275,9 +289,10 @@ def _requested_update_apps():
 def site_task(name: str, task_id: str):
     """Poll a task this site started. Scoped because the bench-wide /tasks/<id>
     needs a bench token, and ownership is checked so one site can't read another's."""
-    bench_root = Path(current_app.config["BENCH_ROOT"])
+    bench_root = ApiRequest.get_bench_root()
+    reader = TaskReader(bench_root)
     try:
-        task = TaskReader(bench_root).read_task(task_id)
+        task = reader.read_task(task_id)
     except TaskNotFoundError:
         raise  # the app-wide handler answers 404 task_not_found
     except Exception:
@@ -290,10 +305,11 @@ def site_task(name: str, task_id: str):
         return jsonify(_operation_task_data(task.as_dict(), str(operation.state)))
     if args.get("site") != name and name not in (args.get("sites") or []):
         return error_response("forbidden", "Task does not belong to this site.", 403)
-    return jsonify(task.as_dict())
+    return jsonify({**task.as_dict(), **reader.get_progress(task)})
 
 
 def _task_operation(bench_root: Path, args: dict):
+    """The migration a task belongs to, if any."""
     operation_id = args.get("operation_id")
     if not isinstance(operation_id, str):
         return None
@@ -304,6 +320,7 @@ def _task_operation(bench_root: Path, args: dict):
 
 
 def _operation_task_data(data: dict, state: str) -> dict:
+    """The task data with the migration state."""
     if state == "completed":
         data.update(status="success", exit_code=0)
     elif state in {"needs_attention", "revert_failed", "reverted"}:
@@ -316,7 +333,8 @@ def _operation_task_data(data: dict, state: str) -> dict:
 @sites_bp.delete("/<name>/apps/<app>")
 @require_scope(site_name)
 def delete_site_app(name: str, app: str):
-    bench_root = Path(current_app.config["BENCH_ROOT"])
+    """Queue an app uninstall from the site."""
+    bench_root = ApiRequest.get_bench_root()
     if not site_exists(bench_root, name):
         return site_not_found()
     err = validate_app_name(app)
@@ -334,8 +352,11 @@ def delete_site_app(name: str, app: str):
         return jsonify({"app": app, "disabled": True})
 
     force = request.args.get("force") == "true"
+    remove_from_bench = request.args.get("remove_from_bench") != "false"
     try:
-        task_id = UninstallAppTask.queue(bench, site=name, app=app, force=force)
+        task_id = UninstallAppTask.queue(
+            bench, site=name, app=app, force=force, remove_from_bench=remove_from_bench
+        )
     except Exception as error:
         return task_failure(error)
     return accepted_task_response(bench_root, task_id)

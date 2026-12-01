@@ -17,6 +17,7 @@ if [ -z "$hooks" ]; then
     exit 1
 fi
 app=$(basename "$(dirname "$hooks")")
+github_url=${PILOT_GITHUB_URL:-https://github.com}
 commit=$(git -C "$app_dir" rev-parse HEAD)
 
 # [tool.bench.assets] as Frappe Cloud reads it, or an array of such tables for an app with
@@ -68,9 +69,33 @@ mkdir -p "$bench/apps" "$bench/sites/assets"
 # When the app is frappe itself, the checkout is the framework that gets built.
 apps=(frappe)
 if [ "$app" != frappe ]; then
-    git clone --quiet --depth 1 --branch "$frappe_branch" https://github.com/frappe/frappe "$bench/apps/frappe"
+    git clone --quiet --depth 1 --branch "$frappe_branch" "$github_url/frappe/frappe" "$bench/apps/frappe"
     apps+=("$app")
 fi
+# The hooks.py `required_apps` as GitHub slugs; a bare name is a frappe/ repository.
+required_apps() {
+    python3 - "$hooks" <<'EOF'
+import ast
+import sys
+
+for node in ast.parse(open(sys.argv[1]).read()).body:
+    if isinstance(node, ast.Assign) and any(getattr(target, "id", "") == "required_apps" for target in node.targets):
+        for name in ast.literal_eval(node.value):
+            print(name if "/" in name else f"frappe/{name}")
+EOF
+}
+# A substitution, so a malformed hooks.py stops the build.
+required_output=$(required_apps)
+# Frontends import from sibling checkouts of the apps they require, such as CRM's @whatsapp/ui.
+for slug in $required_output; do
+    [ "${slug##*/}" = frappe ] && continue
+    branch_args=()
+    if git ls-remote --exit-code --heads "$github_url/$slug" "$frappe_branch" > /dev/null; then
+        branch_args=(--branch "$frappe_branch")
+    fi
+    echo "==> Checking out required app $slug"
+    git clone --quiet --depth 1 "${branch_args[@]}" "$github_url/$slug" "$bench/apps/${slug##*/}"
+done
 # A copy, not a symlink: frappe-ui finds the app by walking up the real path to apps/.
 cp -a "$app_dir" "$bench/apps/$app"
 app_dir="$bench/apps/$app"
@@ -82,19 +107,23 @@ done
 # Some SPAs import their dev ports from here at build time; these are Frappe's defaults.
 echo '{"webserver_port": 8000, "socketio_port": 9000}' > "$bench/sites/common_site_config.json"
 
+# App build scripts such as `pnpm --filter frontend build` need the pnpm installed into ~/.local/bin.
+pilot_root=$(dirname "$(dirname "$(realpath "$0")")")
+export PATH="$PATH:$HOME/.local/bin"
+install_js_dependencies() {
+    PYTHONPATH="$pilot_root" python3 -m pilot.core.app.node_packages "$@"
+}
+
 echo "==> Installing JS dependencies"
-(cd "$bench/apps/frappe" && yarn install --frozen-lockfile --silent)
+if [ "$app" != frappe ]; then
+    install_js_dependencies "$bench/apps/frappe"
+fi
 build_dirs=()
-[ "$app" != frappe ] && build_dirs+=("")
 for spa in "${spas[@]}"; do
     read -r build_dir _ _ <<< "$spa"
     [ "$build_dir" != "-" ] && build_dirs+=("$build_dir")
 done
-for dir in "${build_dirs[@]}"; do
-    if [ -f "$app_dir/${dir:+$dir/}package.json" ]; then
-        (cd "$app_dir/$dir" && yarn install --frozen-lockfile --silent)
-    fi
-done
+install_js_dependencies "$app_dir" "${build_dirs[@]}"
 
 # As `bench build` does: bundles import "<app>/public/node_modules/...", such as Frappe's desk.bundle.scss.
 for name in "${apps[@]}"; do
@@ -106,10 +135,41 @@ done
 echo "==> Building"
 # FRAPPE_DOCKER_BUILD skips the Redis cache refresh; there is no Redis here.
 (cd "$bench/apps/frappe" && FRAPPE_DOCKER_BUILD=1 yarn run production --apps "$app" --run-build-command)
+# `bench build` builds the islands desk draws, such as charts, and its `after_app_build` hook
+# builds page islands; yarn does neither. Page islands here hold only Frappe's pages, which a
+# bench with no other app's pages uses as they are.
+if [ "$app" = frappe ]; then
+    for script in build-framework.js build-pages.js; do
+        if [ -f "$app_dir/ui/vite/island/$script" ]; then
+            (cd "$app_dir" && node "ui/vite/island/$script" --production)
+        fi
+    done
+fi
+
+# Exported Studio apps are studio/<name>/<scrubbed name>.json; Frappe's own studio/frontend is the editor.
+has_studio_apps() {
+    python3 -c 'import sys; from pathlib import Path; sys.exit(not any(
+        path.stem == path.parent.name.replace(" ", "_").replace("-", "_").lower()
+        for path in Path(sys.argv[1]).glob("studio/*/*.json")))' "$app_dir"
+}
+# The `after_app_build` hook builds them in Python into <app>/public/app_builds, so this needs
+# Frappe's Python package. The build reads no database, so mysqlclient and its headers are left out.
+if [ -f "$bench/apps/frappe/studio/frontend/package.json" ] && has_studio_apps; then
+    echo "==> Building Studio apps"
+    command -v uv > /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
+    install_js_dependencies "$bench/apps/frappe/studio/frontend"
+    echo "mysqlclient; python_version < '0'" > "$work/overrides.txt"
+    # Editable, so Frappe finds the editor in this clone; uv takes the Python Frappe requires.
+    (cd "$bench/apps/frappe" && uv venv --quiet "$work/env")
+    VIRTUAL_ENV="$work/env" uv pip install --quiet --override "$work/overrides.txt" -e "$bench/apps/frappe"
+    (cd "$bench/sites" && PYTHONPATH="$app_dir" "$work/env/bin/python" -c \
+        'import sys; from frappe.studio.build import build_standard_apps; build_standard_apps(sys.argv[1:])' "$app")
+fi
 
 # esbuild bundles are optional (an app may only ship a SPA); declared SPA paths are not.
 paths=()
 [ -d "$app_dir/$app/public/dist" ] && paths+=("$app/public/dist")
+[ -d "$app_dir/$app/public/app_builds" ] && paths+=("$app/public/app_builds")
 for spa in "${spas[@]}"; do
     read -r _ out index <<< "$spa"
     for path in "$out" "$index"; do
@@ -150,18 +210,14 @@ from pathlib import Path
 
 app, commit, assets_dir, *paths = sys.argv[1:]
 manifest = {"app": app, "commit": commit, "paths": paths}
-# Page islands belong to each bench, not to the archive.
-page_islands = "/assets/frappe/dist/page-island/"
 for name in ("assets.json", "assets-rtl.json"):
     source = Path(assets_dir) / name
     entries = json.loads(source.read_text()) if source.exists() else {}
-    manifest[name] = {
-        key: url for key, url in entries.items() if url.startswith(f"/assets/{app}/") and not url.startswith(page_islands)
-    }
+    manifest[name] = {key: url for key, url in entries.items() if url.startswith(f"/assets/{app}/")}
 print(json.dumps(manifest, indent=1))
 EOF
 archive="$app-$commit.tar.gz"
-tar_args=(--exclude=frappe/public/dist/page-island -C "$work" manifest.json)
+tar_args=(-C "$work" manifest.json)
 [ ${#paths[@]} -gt 0 ] && tar_args+=(-C "$app_dir" "${paths[@]}")
 tar -czf "$out_dir/$archive" "${tar_args[@]}"
 (cd "$out_dir" && sha256sum "$archive" > "$archive.sha256")

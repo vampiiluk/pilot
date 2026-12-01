@@ -20,7 +20,7 @@ class SetupConfiguration(TypedDict):
     reload_python: bool
     watch_admin_js: bool
     db_type: str
-    allow_developer_mode: bool
+    enable_code_editor: bool
     mariadb_admin_user: str
     mariadb_socket_path: str
     mariadb_host: str
@@ -42,6 +42,9 @@ class SetupConfiguration(TypedDict):
     app_repo: str
     app_branch: str
     workers: list[WorkerGroup]
+    country: str
+    countries: list[str]
+    server_country: str
     admin_password_configured: bool
     mariadb_password_configured: bool
     postgres_password_configured: bool

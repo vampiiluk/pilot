@@ -59,10 +59,20 @@ def test_bench_loads_from_path(tmp_path: Path) -> None:
     assert bench.config.name == "alpha"
 
 
+def test_bench_makes_a_relative_path_absolute(tmp_path: Path, monkeypatch) -> None:
+    bench_dir = tmp_path / "benches" / "alpha"
+    _write_bench_toml(bench_dir, "alpha")
+    monkeypatch.chdir(tmp_path)
+
+    bench = Bench("benches/alpha")
+
+    assert bench.path == bench_dir
+
+
 def test_bench_loads_name_from_known_benches_dir(tmp_path: Path, monkeypatch) -> None:
     bench_dir = tmp_path / "benches" / "alpha"
     _write_bench_toml(bench_dir, "alpha")
-    monkeypatch.setattr("pilot.utils.cli_root", lambda: tmp_path)
+    monkeypatch.setattr("pilot.core.server.Server.root", tmp_path)
 
     bench = Bench("alpha")
 
@@ -73,7 +83,7 @@ def test_bench_loads_name_from_known_benches_dir(tmp_path: Path, monkeypatch) ->
 def test_server_resolves_bench_by_name(tmp_path: Path, monkeypatch) -> None:
     bench_dir = tmp_path / "benches" / "alpha"
     _write_bench_toml(bench_dir, "alpha")
-    monkeypatch.setattr("pilot.utils.cli_root", lambda: tmp_path)
+    monkeypatch.setattr("pilot.core.server.Server.root", tmp_path)
 
     bench = Server().bench("alpha")
 
@@ -336,7 +346,7 @@ def test_app_has_marketplace_update_false_when_advertised_commit_is_checked_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _app_on_branch(tmp_path, "https://github.com/frappe/myapp")
-    monkeypatch.setattr("pilot.core.app.installed_app_version", lambda *_: "1.0.0")
+    monkeypatch.setattr("pilot.internal.host_resources.InstalledPackages.get_version", lambda *_: "1.0.0")
     entry = {
         "name": "myapp",
         "repo": "https://github.com/frappe/myapp",
@@ -353,7 +363,7 @@ def test_app_has_marketplace_update_false_when_advertised_commit_is_unrelated(
 ) -> None:
     """A commit git cannot fetch or relate to HEAD is not proof of an update."""
     app = _app_on_branch(tmp_path, "https://github.com/frappe/myapp")
-    monkeypatch.setattr("pilot.core.app.installed_app_version", lambda *_: "1.0.0")
+    monkeypatch.setattr("pilot.internal.host_resources.InstalledPackages.get_version", lambda *_: "1.0.0")
     entry = {
         "name": "myapp",
         "repo": "https://github.com/frappe/myapp",
@@ -387,7 +397,7 @@ def _shallow_app(tmp_path: Path) -> tuple[App, Path, list[str]]:
 
 def test_shallow_clone_does_not_offer_an_older_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app, _, shas = _shallow_app(tmp_path)
-    monkeypatch.setattr("pilot.core.app.installed_app_version", lambda *_: "1.0.0")
+    monkeypatch.setattr("pilot.internal.host_resources.InstalledPackages.get_version", lambda *_: "1.0.0")
     _publish(
         {
             "name": "myapp",
@@ -401,7 +411,7 @@ def test_shallow_clone_does_not_offer_an_older_release(tmp_path: Path, monkeypat
 
 def test_shallow_clone_offers_a_newer_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app, _, shas = _shallow_app(tmp_path)
-    monkeypatch.setattr("pilot.core.app.installed_app_version", lambda *_: "1.0.0")
+    monkeypatch.setattr("pilot.internal.host_resources.InstalledPackages.get_version", lambda *_: "1.0.0")
     _publish(
         {
             "name": "myapp",
@@ -443,7 +453,7 @@ def test_app_update_target_prefers_the_release_on_the_apps_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _app_on_branch(tmp_path, "https://github.com/frappe/myapp", branch="version-15")
-    monkeypatch.setattr("pilot.core.app.installed_app_version", lambda *_: "1.0.0")
+    monkeypatch.setattr("pilot.internal.host_resources.InstalledPackages.get_version", lambda *_: "1.0.0")
     ahead = _commit_ahead_of_head(app)
     entry = {
         "name": "myapp",
@@ -476,6 +486,7 @@ def test_app_install_checks_out_the_pinned_commit_before_validating(tmp_path: Pa
     seen_at_validation = {}
 
     with (
+        patch.object(type(bench), "is_initialized", new=True),
         patch.object(App, "validate", lambda self: seen_at_validation.update(sha=self.installed_hash)),
         patch.object(App, "_install_into_environment"),
         patch.object(App, "_build_assets_via_env_manager"),
@@ -746,6 +757,7 @@ def test_bench_init_apps_comes_from_config(tmp_path: Path) -> None:
 
 def test_process_definitions_returns_correct_count(tmp_path: Path) -> None:
     bench = make_bench(tmp_path)
+    bench.config.admin.enabled = True
     # workers: default=2, short=1, long=1 => 4 worker processes
     # plus web, socketio, schedule, redis_cache, redis_queue = 5
     # plus admin, watch (on by default in dev) = 2
@@ -759,6 +771,7 @@ def test_process_definitions_returns_correct_count(tmp_path: Path) -> None:
 
 def test_process_definitions_watch_admin_js_adds_vite_ui(tmp_path: Path) -> None:
     bench = make_bench(tmp_path)
+    bench.config.admin.enabled = True
     definitions = ProcessManager(bench, watch_admin_js=True)._process_definitions()
     assert "admin-ui" in [pd.name for pd in definitions]
     assert len(definitions) == 12
@@ -766,6 +779,7 @@ def test_process_definitions_watch_admin_js_adds_vite_ui(tmp_path: Path) -> None
 
 def test_process_definitions_can_disable_app_watch(tmp_path: Path) -> None:
     bench = make_bench(tmp_path)
+    bench.config.admin.enabled = True
     bench.config.watch_apps_js = False
     definitions = ProcessManager(bench)._process_definitions()
     assert "watch" not in [pd.name for pd in definitions]
@@ -810,8 +824,63 @@ def test_systemd_definitions_leave_scheduling_to_worker_pool(tmp_path: Path) -> 
     bench = make_bench(tmp_path)
     bench.config.production.process_manager = "systemd"
     names = [pd.name for pd in ProcessManager(bench)._prod_process_definitions()]
-    assert "worker_pool" in names
+    assert any(name.startswith("worker_pool") for name in names)
     assert "schedule" not in names
+
+
+def test_systemd_runs_one_worker_pool_per_group(tmp_path: Path) -> None:
+    from pilot.config.worker import WorkerGroup
+
+    bench = make_bench(tmp_path)
+    bench.config.production.process_manager = "systemd"
+    bench.config.workers.groups = [
+        WorkerGroup(queues=["default"], count=4),
+        WorkerGroup(queues=["short"], count=3),
+        WorkerGroup(queues=["long"], count=2),
+    ]
+    pools = {
+        pd.name: shlex.join(pd.argv)
+        for pd in ProcessManager(bench)._prod_process_definitions()
+        if pd.name.startswith("worker_pool")
+    }
+    assert pools.keys() == {"worker_pool_default", "worker_pool_short", "worker_pool_long"}
+    assert pools["worker_pool_default"].endswith("--num-workers 4 --queue default")
+    assert pools["worker_pool_long"].endswith("--num-workers 2 --queue long")
+    assert all(
+        pd.stop_main_process_only
+        for pd in ProcessManager(bench)._prod_process_definitions()
+        if pd.name.startswith("worker_pool")
+    )
+
+
+def test_systemd_groups_with_the_same_queues_share_a_pool(tmp_path: Path) -> None:
+    from pilot.config.worker import WorkerGroup
+
+    bench = make_bench(tmp_path)
+    bench.config.production.process_manager = "systemd"
+    bench.config.workers.groups = [
+        WorkerGroup(queues=["default"], count=2),
+        WorkerGroup(queues=["long"], count=1),
+        WorkerGroup(queues=["default"], count=3),
+    ]
+    pools = {
+        pd.name: shlex.join(pd.argv)
+        for pd in ProcessManager(bench)._prod_process_definitions()
+        if pd.name.startswith("worker_pool")
+    }
+    assert pools.keys() == {"worker_pool_default", "worker_pool_long"}
+    assert pools["worker_pool_default"].endswith("--num-workers 5 --queue default")
+
+
+def test_systemd_keeps_the_worker_pool_name_for_one_group(tmp_path: Path) -> None:
+    from pilot.config.worker import WorkerGroup
+
+    bench = make_bench(tmp_path)
+    bench.config.production.process_manager = "systemd"
+    bench.config.workers.groups = [WorkerGroup(queues=["default", "short", "long"], count=2)]
+    pools = [pd for pd in ProcessManager(bench)._prod_process_definitions() if pd.name.startswith("worker_pool")]
+    assert [pd.name for pd in pools] == ["worker_pool"]
+    assert pools[0].log_file == bench.logs_path / "worker_pool.log"
 
 
 def test_process_definitions_worker_names_are_numbered(tmp_path: Path) -> None:
@@ -995,14 +1064,19 @@ def test_site_create_mariadb_when_bench_is_mariadb(tmp_path: Path, monkeypatch: 
     bench = make_bench(tmp_path)  # mariadb bench, root_password="root"
     captured = _capture_site_cmd(monkeypatch)
     statements = _capture_admin_sql(monkeypatch)
-    monkeypatch.setattr("pilot.managers.database.mariadb.MariaDBManager._detect_socket", lambda self: "")
+    monkeypatch.setattr(
+        "pilot.managers.database.mariadb.MariaDBManager.client_socket", property(lambda self: "/pilot/run/mysqld.sock")
+    )
 
     Site(SiteConfig(name="mdb.localhost", apps=["frappe"], admin_password="secret"), bench).create()
 
     cmd = captured["cmd"]
     # mariadb is frappe's default engine - no --db-type flag is passed
     assert "--db-type" not in cmd
-    assert "--db-host" in cmd
+    # TCP even when the socket exists: the sandbox hides it.
+    assert "--db-socket" not in cmd
+    assert cmd[cmd.index("--db-host") + 1] == "127.0.0.1"
+    assert cmd[cmd.index("--db-port") + 1] == str(bench.config.mariadb.port)
     database = cmd[cmd.index("--db-name") + 1]
     user = cmd[cmd.index("--db-root-username") + 1]
     assert user.startswith("pilot_setup_")
@@ -1184,7 +1258,7 @@ def test_after_a_revert_a_disconnected_newer_release_is_still_offered(
     subprocess.run(["git", "-C", str(app.path), "fetch", "-q", "--depth", "1", "origin", shas[3]], check=True)
     subprocess.run(["git", "-C", str(app.path), "fetch", "-q", "--depth", "1", "origin", shas[1]], check=True)
     subprocess.run(["git", "-C", str(app.path), "checkout", "-q", "-B", "main", shas[1]], check=True)
-    monkeypatch.setattr("pilot.core.app.installed_app_version", lambda *_: "1.0.0")
+    monkeypatch.setattr("pilot.internal.host_resources.InstalledPackages.get_version", lambda *_: "1.0.0")
     _publish(
         {
             "name": "myapp",
@@ -1194,3 +1268,51 @@ def test_after_a_revert_a_disconnected_newer_release_is_still_offered(
     )
 
     assert app.update_target() == RevisionPin(kind="commit", ref=shas[3])
+
+
+@pytest.mark.parametrize("follow_branch", [False, True])
+def test_a_marketplace_app_follows_its_branch_tip_without_a_release_for_it_or_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, follow_branch: bool
+) -> None:
+    from unittest.mock import patch
+
+    app = _app_on_branch(tmp_path, "https://github.com/frappe/myapp", branch="my-feature")
+    app.config.follow_branch = follow_branch
+    released_branch = "my-feature" if follow_branch else "version-15"
+    _publish(
+        {
+            "name": "myapp",
+            "repo": "https://github.com/frappe/myapp",
+            "releases": [{"version": "1.0.0", "branch": released_branch, "commit": "a" * 40}],
+        }
+    )
+
+    with patch("pilot.internal.git.GitRepo.remote_branch_sha", return_value="b" * 40):
+        target = app.update_target()
+
+    assert target == RevisionPin(kind="commit", ref="b" * 40)
+
+
+def test_follow_branch_is_kept_in_bench_toml(tmp_path: Path) -> None:
+    bench = make_bench(tmp_path)
+    bench.config.apps.append(AppConfig(name="myapp", repo="https://github.com/frappe/myapp", branch="dev", follow_branch=True))
+    bench.config.write(tmp_path)
+
+    reread = BenchConfig.read(tmp_path).get_app_by_name("myapp")
+
+    assert reread.follow_branch is True
+
+
+def test_set_follow_branch_turns_the_flag_on_and_off_in_bench_toml(tmp_path: Path) -> None:
+    bench = make_bench(tmp_path)
+    bench.config.write(tmp_path)
+    app = App(AppConfig(name="myapp", repo="https://github.com/frappe/myapp", branch="develop"), bench)
+
+    app.set_follow_branch(True)
+    added = BenchConfig.read(tmp_path).get_app_by_name("myapp")
+    app.set_follow_branch(False)
+    removed = BenchConfig.read(tmp_path).get_app_by_name("myapp")
+
+    assert (added.branch, added.follow_branch) == ("develop", True)
+    assert removed.follow_branch is False
+    assert app.config.follow_branch is False

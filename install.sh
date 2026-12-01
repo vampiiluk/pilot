@@ -23,6 +23,13 @@ SUDO_PASS="${SUDO_PASS:-}"
 # The default install pulls a prebuilt release tarball; --dev clones develop and
 # compiles the admin frontend from source.
 DEV_MODE="${PILOT_DEV:-}"
+# --ci skips everything a test bench with an external database does not need:
+# the database servers (use a container instead), production traffic serving,
+# and headless browsers. CI still gets clients, dev headers, redis, uv and the
+# admin environment.
+CI_MODE="${PILOT_CI:-}"
+# A release tag such as v0.0.87 installs that release instead of the latest.
+PILOT_VERSION="${PILOT_VERSION:-}"
 
 MARIADB_REPO_SETUP_URL="https://r.mariadb.com/downloads/mariadb_repo_setup"
 # Match the runtime's own defaults (MariaDBManager/PostgresManager).
@@ -34,6 +41,9 @@ while [ $# -gt 0 ]; do
         --user) BENCH_USER="$2"; shift 2 ;;
         --user=*) BENCH_USER="${1#*=}"; shift ;;
         --dev) DEV_MODE=1; shift ;;
+    --ci) CI_MODE=1; shift ;;
+        --version) PILOT_VERSION="$2"; shift 2 ;;
+        --version=*) PILOT_VERSION="${1#*=}"; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
@@ -158,14 +168,10 @@ pkg_available() {
 }
 
 # Naming an installed provider's package again makes pacman remove the provider.
-pkg_install_missing() {
-    missing=""
+missing_packages() {
     for package in "$@"; do
-        pkg_installed "$package" || missing="$missing $package"
+        pkg_installed "$package" || printf '%s\n' "$package"
     done
-    [ -z "$missing" ] && return 0
-    # shellcheck disable=SC2086
-    pkg_install $missing
 }
 
 # Vendors (MariaDB, NodeSource, Homebrew) only publish `curl | bash` installers
@@ -189,7 +195,7 @@ fetch_and_run_as_root() {
     rm -f "$tmp"
 }
 
-# download_installer needs curl before bootstrap_packages would install it.
+# download_installer needs curl before the system packages are installed.
 ensure_curl() {
     command -v curl >/dev/null 2>&1 && return 0
     [ "$DISTRO" = "macos" ] && return 0
@@ -221,18 +227,42 @@ ensure_homebrew() {
 # password prompt in the middle of `pilot init` or a deploy.
 
 # Bare images ship almost nothing: the tools this script and Pilot both need
-# before first use, plus the build deps for the admin venv and frappe wheels.
+# before first use, plus the build deps for the admin venv and frappe wheels,
+# and shared libraries for Frappe v16+ headless Chromium PDF generator.
 # cron runs scheduled backups; Frappe's restore runs `file` to tell a gzipped dump apart.
 bootstrap_packages() {
     case "$DISTRO" in
         macos)
-            pkg_install git python3 ;;
-        debian|ubuntu)
-            pkg_install git curl bash sudo ca-certificates python3 python3-dev build-essential tzdata cron file ;;
+            printf '%s\n' git python3 ripgrep ;;
+        debian)
+            if [ -n "$CI_MODE" ]; then
+                printf '%s\n' git curl bash sudo ca-certificates python3 python3-dev build-essential tzdata cron file ripgrep
+            else
+                # Headless browsers for E2E; backend CI jobs bring their own or none.
+                printf '%s\n' git curl bash sudo ca-certificates python3 python3-dev build-essential tzdata cron file ripgrep \
+                    libnss3 libatk1.0-0 libatk-bridge2.0-0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2
+            fi ;;
+        ubuntu)
+            if [ -n "$CI_MODE" ]; then
+                printf '%s\n' git curl bash sudo ca-certificates python3 python3-dev build-essential tzdata cron file ripgrep
+            else
+                printf '%s\n' git curl bash sudo ca-certificates python3 python3-dev build-essential tzdata cron file ripgrep \
+                    libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
+            fi ;;
         fedora)
-            pkg_install git curl bash sudo shadow-utils python3 python3-devel gcc gcc-c++ make tzdata cronie file ;;
+            if [ -n "$CI_MODE" ]; then
+                printf '%s\n' git curl bash sudo shadow-utils python3 python3-devel gcc gcc-c++ make tzdata cronie file ripgrep
+            else
+                printf '%s\n' git curl bash sudo shadow-utils python3 python3-devel gcc gcc-c++ make tzdata cronie file ripgrep \
+                    nss atk at-spi2-atk libXcomposite libXdamage libXfixes libXrandr mesa-libgbm alsa-lib
+            fi ;;
         arch)
-            pkg_install git curl bash sudo python base-devel tzdata cronie file ;;
+            if [ -n "$CI_MODE" ]; then
+                printf '%s\n' git curl bash sudo python base-devel tzdata cronie file ripgrep
+            else
+                printf '%s\n' git curl bash sudo python base-devel tzdata cronie file ripgrep \
+                    nss atk at-spi2-atk libxcomposite libxdamage libxfixes libxrandr mesa alsa-lib
+            fi ;;
     esac
 }
 
@@ -247,42 +277,65 @@ enable_cron() {
 # Debian/Ubuntu ship an older MariaDB than we want, so add the official repo
 # before the single pkg_update below refreshes both it and the base indices.
 add_distro_repos() {
+    # CI benches bring their own database in a container and need no vendor repos.
+    [ -z "$CI_MODE" ] || return 0
     case "$DISTRO" in
         debian|ubuntu)
             fetch_and_run_as_root "$MARIADB_REPO_SETUP_URL" \
                 --mariadb-server-version="mariadb-$MARIADB_VERSION" \
-                --skip-maxscale;;
+                --skip-maxscale ;;
     esac
 }
 
 # One MariaDB, PostgreSQL and Redis per bench user (rootless, systemctl --user),
 # shared across that user's benches. The dev headers are for the Python client
 # libraries frappe's virtualenv compiles during `pilot init`.
-install_database_engines() {
+database_packages() {
     case "$DISTRO" in
         macos)
-            pkg_install "mariadb@$MARIADB_VERSION" "postgresql@$POSTGRES_VERSION" redis ;;
+            if [ -n "$CI_MODE" ]; then
+                missing_packages redis
+            else
+                missing_packages "mariadb@$MARIADB_VERSION" "postgresql@$POSTGRES_VERSION" redis
+            fi ;;
         debian|ubuntu)
-            pkg_install mariadb-server mariadb-client libmariadb-dev postgresql postgresql-client libpq-dev pkg-config redis-server ;;
+            if [ -n "$CI_MODE" ]; then
+                # CI benches use an external database, so the servers stay out.
+                # Clients and headers stay: the CLI shells out to them and the
+                # virtualenv compiles client libraries against the headers.
+                missing_packages mariadb-client libmariadb-dev postgresql-client libpq-dev pkg-config redis-server
+            else
+                missing_packages mariadb-server mariadb-client libmariadb-dev postgresql postgresql-client libpq-dev pkg-config redis-server
+            fi ;;
         fedora)
             # Fedora 41+ ships valkey in place of redis (the alias the runtime resolves).
-            pkg_install mariadb-server mariadb mariadb-connector-c-devel postgresql-server postgresql libpq-devel pkgconf-pkg-config valkey ;;
+            if [ -n "$CI_MODE" ]; then
+                missing_packages mariadb mariadb-connector-c-devel postgresql libpq-devel pkgconf-pkg-config valkey
+            else
+                missing_packages mariadb-server mariadb mariadb-connector-c-devel postgresql-server postgresql libpq-devel pkgconf-pkg-config valkey
+            fi ;;
         arch)
-            pkg_install_missing mariadb mariadb-clients mariadb-libs postgresql postgresql-libs pkgconf redis ;;
+            if [ -n "$CI_MODE" ]; then
+                missing_packages mariadb-clients mariadb-libs postgresql-libs pkgconf redis
+            else
+                missing_packages mariadb mariadb-clients mariadb-libs postgresql postgresql-libs pkgconf redis
+            fi ;;
     esac
 }
 
 # What `pilot setup production` needs. Installing the WAF module up front keeps
 # enabling the WAF later a non-root operation too.
-install_production_packages() {
+production_packages() {
+    # CI benches never serve production traffic.
+    [ -z "$CI_MODE" ] || return 0
     case "$DISTRO" in
-        macos)  pkg_install nginx certbot ;;
+        macos)  printf '%s\n' nginx certbot ;;
         debian|ubuntu|fedora)
             waf=$(waf_packages)
-            [ -n "$waf" ] || echo "Warning: the nginx ModSecurity module is not packaged for this release, so the WAF is unavailable."
+            [ -n "$waf" ] || echo "Warning: the nginx ModSecurity module is not packaged for this release, so the WAF is unavailable." >&2
             # shellcheck disable=SC2086
-            pkg_install nginx certbot supervisor $waf ;;
-        arch)   pkg_install nginx certbot supervisor ;;
+            printf '%s\n' nginx certbot supervisor $waf ;;
+        arch)   printf '%s\n' nginx certbot supervisor ;;
     esac
 }
 
@@ -302,8 +355,8 @@ install_node() {
         if [ "$NODE_VERSION" -ge 24 ] 2>/dev/null; then
             return 0
         fi
-        echo "❌ Error: Pilot needs Node.js 24 or later, but found $(node -v)."
-        echo "Please install Node.js 24 or later and retry."
+        echo "❌ Error: Pilot needs Node.js 24 or later, but found $(node -v) at $(command -v node)."
+        echo "Install Node.js 24 or later, or put it first on PATH, and retry."
         exit 1
     fi
     # An unknown distro only gets Node when apt is there to install it.
@@ -353,7 +406,11 @@ install_system_packages() {
     # useradd). A non-root install may skip it only when the complete host stack
     # is already present, such as the second pass after root provisioning.
     if ! is_root; then
-        system_packages_present && return 0
+        if system_packages_present; then
+            # Node is present, so this only rejects one older than 24.
+            install_node
+            return 0
+        fi
         if ! command -v sudo >/dev/null 2>&1; then
             echo "sudo is not installed and you are not root, so base packages cannot"
             echo "be installed. Re-run this installer as root first, then as the bench user:"
@@ -367,10 +424,10 @@ install_system_packages() {
     ensure_curl
     add_distro_repos
     pkg_update
-    bootstrap_packages
+    # Package lists contain whitespace-separated package names.
+    # shellcheck disable=SC2046
+    pkg_install $(bootstrap_packages) $(database_packages) $(production_packages)
     enable_cron
-    install_database_engines
-    install_production_packages
     # shellcheck disable=SC2086
     disable_system_services $new_services
     install_node
@@ -442,6 +499,18 @@ create_bench_user() {
     echo "Creating user '$1'..."
     useradd -m -s /bin/bash "$1"
     usermod -aG "$(admin_group)" "$1" 2>/dev/null || true
+    add_user_bus_env "$1"
+}
+
+# `su` and `sudo -iu` open no login session, so `systemctl --user` finds no
+# runtime directory or D-Bus socket without these.
+add_user_bus_env() {
+    rc="$(getent passwd "$1" | cut -d: -f6)/.bashrc"
+    cat >>"$rc" <<'EOF'
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+EOF
+    chown "$1:" "$rc"
 }
 
 # Bench services are `systemctl --user` units, which need this user's systemd
@@ -512,6 +581,67 @@ EOF
     chmod 644 /etc/logrotate.d/pilot
 }
 
+# The distro mariadbd AppArmor profile (Ubuntu 26.04) denies ~/pilot; it includes
+# local/mariadbd, where this keeps one block per bench user. An empty profile
+# (MariaDB's own repo) or no AppArmor skips it.
+install_mariadb_apparmor_override() {
+    home="$(bench_home "$1")"
+    apparmor_dir="${APPARMOR_DIR:-/etc/apparmor.d}"
+    profile="$apparmor_dir/mariadbd"
+    [ -n "$home" ] && [ -f "$profile" ] || return 0
+    grep -q '^[[:space:]]*profile[[:space:]]' "$profile" || return 0
+    echo "Allowing mariadbd to use Pilot's MariaDB directories for '$1'..."
+    override="$apparmor_dir/local/mariadbd"
+    begin="# BEGIN Pilot for '$1'"
+    end="# END Pilot for '$1'"
+    mkdir -p "$apparmor_dir/local"
+    touch "$override"
+    {
+        awk -v begin="$begin" -v end="$end" '$0 == begin { skip = 1 } !skip { print } $0 == end { skip = 0 }' "$override"
+        cat <<EOF
+$begin
+owner $home/pilot/databases/ r,
+owner $home/pilot/databases/mariadb/ r,
+owner $home/pilot/databases/mariadb/** rwk,
+owner $home/pilot/system/logs/ r,
+owner $home/pilot/system/logs/** rw,
+$end
+EOF
+    } > "$override.pilot"
+    mv "$override.pilot" "$override"
+    chmod 644 "$override"
+    if command -v apparmor_parser >/dev/null 2>&1; then
+        apparmor_parser -r "$profile"
+    fi
+}
+
+# Ubuntu 24.04+ blocks unprivileged user namespaces through AppArmor, so systemd
+# cannot start a sandboxed workload unit (PrivateUsers=) and Pilot falls back to
+# no sandbox. This profile lets systemd-executor, which sets up a unit's
+# namespaces before it starts the unit, create them.
+install_systemd_executor_userns_profile() {
+    apparmor_dir="${APPARMOR_DIR:-/etc/apparmor.d}"
+    executor="${SYSTEMD_EXECUTOR:-/usr/lib/systemd/systemd-executor}"
+    restrict="${USERNS_RESTRICT_SYSCTL:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
+    [ -d "$apparmor_dir" ] && [ -x "$executor" ] && [ "$(cat "$restrict" 2>/dev/null)" = 1 ] || return 0
+    echo "Allowing systemd to create the user namespaces of sandboxed bench units..."
+    cat > "$apparmor_dir/pilot-systemd-executor" <<EOF
+# Managed by Pilot install.sh: lets systemd start sandboxed (PrivateUsers=) units.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile pilot-systemd-executor $executor flags=(unconfined) {
+  userns,
+
+  include if exists <local/pilot-systemd-executor>
+}
+EOF
+    chmod 644 "$apparmor_dir/pilot-systemd-executor"
+    if command -v apparmor_parser >/dev/null 2>&1; then
+        apparmor_parser -r "$apparmor_dir/pilot-systemd-executor"
+    fi
+}
+
 # `command -v` returns the bare name for shell builtins like `test`, but a
 # sudoers Cmnd must be a fully-qualified path or visudo rejects the whole file.
 # Mirror the runtime's shutil.which by taking only an absolute PATH match.
@@ -551,18 +681,84 @@ install_sudoers_grants() {
 "$1 ALL=(ALL) NOPASSWD: $certbot_bin,$mkdir_bin,$test_bin,$openssl_bin"
 }
 
+# Asset builds of large frontends need more memory than a small host without swap
+# has. The bench user may add this swap file for the length of a build; the count
+# lets concurrent builds share it, and a reboot (the file is not in fstab) resets it.
+# Root runs it in the root phase; a non-root install runs it through sudo.
+BUILD_SWAP_HELPER=/usr/local/sbin/pilot-build-swap
+install_build_swap_helper() {
+    [ "$(uname)" = "Linux" ] || return 0
+    command -v swapon >/dev/null 2>&1 || return 0
+    [ -d /etc/sudoers.d ] || return 0
+    helper=$BUILD_SWAP_HELPER
+    staged_helper="$(mktemp)"
+    cat > "$staged_helper" <<'HELPER'
+#!/bin/sh
+set -eu
+dir=/var/lib/pilot
+swapfile=$dir/build.swap
+size_mb=2048
+mkdir -p "$dir"
+exec 9>"$dir/build-swap.lock"
+flock 9
+active() { grep -q "^$swapfile " /proc/swaps; }
+count=$(cat "$dir/build-swap.count" 2>/dev/null || echo 0)
+active || count=0
+case "${1:-}" in
+on)
+    echo $((count + 1)) > "$dir/build-swap.count"
+    [ "$count" -eq 0 ] || exit 0
+    [ "$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)" -eq 0 ] || exit 0
+    if [ "$(df -Pm "$dir" | awk 'NR == 2 {print $4}')" -lt $((size_mb + 1024)) ]; then
+        echo "Not enough free disk for the build swap file." >&2
+        exit 0
+    fi
+    fallocate -l "${size_mb}M" "$swapfile" 2>/dev/null || dd if=/dev/zero of="$swapfile" bs=1M count="$size_mb" status=none
+    chmod 600 "$swapfile"
+    mkswap "$swapfile" >/dev/null
+    swapon --priority -10 "$swapfile"
+    ;;
+off)
+    if [ "$count" -gt 0 ]; then count=$((count - 1)); fi
+    echo "$count" > "$dir/build-swap.count"
+    if [ "$count" -eq 0 ] && active; then swapoff "$swapfile"; fi
+    if [ "$count" -eq 0 ]; then rm -f "$swapfile"; fi
+    ;;
+*)
+    echo "usage: pilot-build-swap on|off" >&2
+    exit 2
+    ;;
+esac
+HELPER
+    if ! run_sudo install -m 755 "$staged_helper" "$helper"; then
+        rm -f "$staged_helper"
+        return 1
+    fi
+    rm -f "$staged_helper"
+    write_sudoers_file "$1-pilot-build-swap" "$1 ALL=(root) NOPASSWD: $helper on,$helper off"
+}
+
+# Swap is optional, so a non-root install without working sudo only warns.
+ensure_build_swap_helper() {
+    [ -x "$BUILD_SWAP_HELPER" ] && return 0
+    if command -v sudo >/dev/null 2>&1 && install_build_swap_helper "$(id -un)"; then
+        return 0
+    fi
+    echo "Warning: could not install the build swap helper. Large asset builds on hosts with little memory may run out of memory." >&2
+}
+
 # A malformed file in /etc/sudoers.d breaks sudo for every user, including the
 # recovery path, so validate before installing. sudo-rs (Ubuntu 26.04) rejects
 # wildcards in arguments; the optional third grant names the same commands bare.
 write_sudoers_file() {
     staged="$(mktemp)"
     echo "$2" > "$staged"
-    if [ -n "${3:-}" ] && sudo --version 2>/dev/null | grep -q '^sudo-rs' && ! visudo -cf "$staged" >/dev/null 2>&1; then
+    if [ -n "${3:-}" ] && sudo --version 2>/dev/null | grep -q '^sudo-rs' && ! run_sudo visudo -cf "$staged" >/dev/null 2>&1; then
         echo "Warning: this sudo rejects argument wildcards, so $1 grants its commands without argument limits." >&2
         echo "$3" > "$staged"
     fi
-    if visudo -cf "$staged" >/dev/null 2>&1; then
-        install -m 440 "$staged" "/etc/sudoers.d/$1"
+    if run_sudo visudo -cf "$staged" >/dev/null 2>&1; then
+        run_sudo install -m 440 "$staged" "/etc/sudoers.d/$1"
     else
         echo "Refusing to install a malformed sudoers grant ($1)." >&2
     fi
@@ -578,7 +774,10 @@ prepare_host() {
     install_nginx_include "$BENCH_USER"
     set_nginx_worker_user "$BENCH_USER"
     install_logrotate "$BENCH_USER"
+    install_mariadb_apparmor_override "$BENCH_USER"
+    install_systemd_executor_userns_profile
     install_sudoers_grants "$BENCH_USER"
+    install_build_swap_helper "$BENCH_USER"
 
     echo ""
     echo "========================================================================"
@@ -590,7 +789,7 @@ prepare_host() {
     echo " the installer again:"
     echo ""
     echo "   su - $BENCH_USER"
-    echo "   curl -fsSL $INSTALL_URL | bash"
+    echo "   curl -fsSL $INSTALL_URL | ${PILOT_VERSION:+PILOT_VERSION=$PILOT_VERSION }bash"
     echo "========================================================================"
 }
 
@@ -613,6 +812,17 @@ require_linger() {
     exit 1
 }
 
+# The releases feed lists prereleases, newest first, and is not under the GitHub API rate limit.
+latest_release_tag() {
+    curl -fsSL --proto '=https' --tlsv1.2 "https://github.com/$GITHUB_SLUG/releases.atom" \
+        | grep -o 'releases/tag/[^"]*' | sed -n '1s|.*/||p'
+}
+
+release_asset_url() {
+    tag="${PILOT_VERSION:-$(latest_release_tag)}"
+    [ -n "$tag" ] && echo "https://github.com/$GITHUB_SLUG/releases/download/$tag/pilot.tar.gz"
+}
+
 # The release tarball ships the compiled admin frontend and a VERSION file;
 # --dev clones the source so contributors build the frontend locally.
 fetch_pilot() {
@@ -627,12 +837,10 @@ fetch_pilot() {
         return
     fi
 
-    echo "Fetching the latest pilot release..."
-    asset_url=$(curl -fsSL --proto '=https' --tlsv1.2 \
-        "https://api.github.com/repos/$GITHUB_SLUG/releases?per_page=1" \
-        | grep -o 'https://[^"]*/pilot\.tar\.gz' | head -n1)
+    echo "Fetching pilot ${PILOT_VERSION:-(latest release)}..."
+    asset_url=$(release_asset_url) || true
     if [ -z "$asset_url" ]; then
-        echo "Could not find a pilot.tar.gz release asset." >&2
+        echo "Could not find the latest Pilot release." >&2
         echo "Install a development checkout instead with: $INSTALL_URL --dev" >&2
         exit 1
     fi
@@ -736,31 +944,23 @@ ensure_admin_venv() {
     [ -f "$admin_venv/bin/python" ] && return 0
     echo "Setting up admin environment..."
     uv venv "$admin_venv" --quiet
-    if command -v python3 >/dev/null 2>&1; then
-        admin_deps=$(python3 -c "
-import tomllib
-with open('$PILOT_DIR/pyproject.toml', 'rb') as f:
-    project = tomllib.load(f)
-print(' '.join(project.get('project', {}).get('optional-dependencies', {}).get('admin', [])))
-" 2>/dev/null)
-    fi
-    if [ -z "$admin_deps" ]; then
-        admin_deps="flask>=3.0 psutil>=5.9 pymysql>=1.1 gunicorn>=21.2 pyjwt[crypto]>=2.8"
-    fi
-    # shellcheck disable=SC2086 # admin_deps is a space-separated list
-    uv pip install --python "$admin_venv/bin/python" --quiet $admin_deps
+    uv pip install --python "$admin_venv/bin/python" --quiet -r "$PILOT_DIR/pyproject.toml" --extra admin
     echo "Admin environment ready."
 }
 
 install_for_user() {
     echo "Setting up your environment..."
     require_linger
+    ensure_build_swap_helper
     fetch_pilot
     rm -f "$PILOT_DIR/bench"
     chmod +x "$PILOT_DIR/bin/pilot"
     ensure_uv
     add_pilot_to_path
     ensure_admin_venv
+    if [ -z "$DEV_MODE" ] && [ -f "$PILOT_DIR/pilot/patches/update_auto_update_schedule.py" ]; then
+        PYTHONPATH="$PILOT_DIR" "$PILOT_DIR/.admin-venv/bin/python" -m pilot.patches.update_auto_update_schedule
+    fi
 
     echo ""
     echo "Pilot installed to $PILOT_DIR"
@@ -773,7 +973,7 @@ install_for_user() {
 }
 
 # ── run ───────────────────────────────────────────────────────────────────────
-require_supported_release
+require_supported_release /etc/os-release
 install_system_packages
 
 if is_root; then

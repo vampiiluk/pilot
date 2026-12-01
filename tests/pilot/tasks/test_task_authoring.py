@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal
@@ -25,6 +26,10 @@ class DemoTask(Task):
     def succeed(self) -> None:
         return None
 
+    @step("build", "Build assets", icon="lucide-hammer")
+    def build(self) -> None:
+        pass
+
 
 def task(tmp_path: Path) -> DemoTask:
     bench = make_bench(tmp_path)
@@ -34,6 +39,17 @@ def task(tmp_path: Path) -> DemoTask:
 def parse_task(cls: type[Task], tmp_path: Path, argv: list[str]) -> Task:
     args = task_parser(cls).parse_args([str(tmp_path), *argv])
     return task_from_args(cls, make_bench(tmp_path), tmp_path, args)
+
+
+def test_clone_branch_overrides_round_trip_through_worker_arguments(tmp_path):
+    from pilot.tasks.clone_bench import CloneBenchTask
+
+    overrides = {"frappe": "feature/one", "erpnext": "version-16"}
+    argv = task_argv_suffix(
+        CloneBenchTask, {"source_bench": "dev", "name": "copy", "app_branches": overrides}
+    )
+    parsed = parse_task(CloneBenchTask, tmp_path, argv)
+    assert parsed.app_branches == overrides
 
 
 def test_step_reports_failure_once(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -114,6 +130,17 @@ def test_task_bool_field_becomes_store_true_flag(tmp_path: Path) -> None:
     assert parse_task(ParserTask, tmp_path, ["site.localhost", "frappe"]).loud is False
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_a_bool_field_that_defaults_to_true_reaches_the_task_either_way(tmp_path: Path, value: bool) -> None:
+    from pilot.tasks.rename_site import RenameSiteTask
+
+    argv = task_argv_suffix(
+        RenameSiteTask, {"site": "a.localhost", "new_name": "b.localhost", "keep_old_hostname": value}
+    )
+
+    assert parse_task(RenameSiteTask, tmp_path, argv).keep_old_hostname is value
+
+
 def test_task_optional_field_uses_kebab_case_flag_and_default(tmp_path: Path) -> None:
     assert parse_task(ParserTask, tmp_path, ["site.localhost", "frappe", "--count", "3"]).count == 3
     assert parse_task(ParserTask, tmp_path, ["site.localhost", "frappe"]).count == 1
@@ -185,3 +212,14 @@ def test_task_argv_suffix_is_derived_from_task_fields() -> None:
         "--mode",
         "safe",
     ]
+
+
+def test_step_prints_its_icon_only_when_given(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    demo = task(tmp_path)
+
+    demo.succeed()
+    demo.build()
+
+    output = capsys.readouterr().out
+    assert re.search(r"^STEP work,[\d.]+ Do work$", output, re.M)
+    assert re.search(r"^STEP build,[\d.]+,lucide-hammer Build assets$", output, re.M)

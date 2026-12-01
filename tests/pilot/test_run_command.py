@@ -1,20 +1,35 @@
-"""Tests for pilot.utils.run_command - timeout, redaction, cancellation."""
+"""Tests for Command and run_command - timeout, redaction, cancellation."""
 
 from __future__ import annotations
 
 import subprocess
+import sys
 import time
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from pilot.exceptions import CommandError
-from pilot.utils import run_command
+from pilot.internal.command import Command, run_command
 
 
 def test_successful_command_returns_completed_process() -> None:
     result = run_command(["echo", "hello"])
     assert result.returncode == 0
+
+
+def test_tee_output_preserves_progress_carriage_returns(capsys) -> None:
+    command = [
+        sys.executable,
+        "-c",
+        'import sys; sys.stdout.write("Updating DocTypes: 0%\\rUpdating DocTypes: 50%\\rUpdating DocTypes: 100%\\nDone\\n"); sys.stdout.flush()',
+    ]
+    result = run_command(command, tee_output=True)
+
+    expected = "Updating DocTypes: 0%\rUpdating DocTypes: 50%\rUpdating DocTypes: 100%\nDone\n"
+    assert result.returncode == 0
+    assert result.stdout == expected
+    assert capsys.readouterr().out == expected
 
 
 def test_nonzero_exit_raises_command_error_with_returncode() -> None:
@@ -31,10 +46,15 @@ def test_timeout_raises_command_error_mentioning_timeout() -> None:
 
 
 def test_timeout_actually_terminates_the_process_group() -> None:
+    marker = f"pilot-timeout-test-{time.monotonic_ns()}"
+    script = (
+        "import subprocess, sys; "
+        "subprocess.run([sys.executable, '-c', 'import time; time.sleep(5)', sys.argv[1]])"
+    )
     with pytest.raises(CommandError):
-        run_command(["sh", "-c", "sleep 5"], timeout=0.3)
+        run_command([sys.executable, "-c", script, marker], timeout=0.3)
     time.sleep(0.2)
-    result = subprocess.run(["pgrep", "-f", "sleep 5"], capture_output=True)
+    result = subprocess.run(["pgrep", "-f", marker], capture_output=True)
     assert result.stdout == b""
 
 
@@ -61,10 +81,8 @@ def test_explicit_child_environment_keeps_task_launch_identity(monkeypatch) -> N
     monkeypatch.setenv("PILOT_NONINTERACTIVE_PRIVILEGES", "1")
     process = MagicMock()
 
-    with patch("pilot.utils.subprocess.Popen", return_value=process) as popen:
-        from pilot.utils import _start_process
-
-        assert _start_process(["true"], None, {"PATH": "/bin"}, False) is process
+    with patch("pilot.internal.command.subprocess.Popen", return_value=process) as popen:
+        assert Command(["true"], env={"PATH": "/bin"}).start() is process
 
     assert popen.call_args.kwargs["env"]["BENCH_TASK_LAUNCH_ID"] == "task-launch"
     assert popen.call_args.kwargs["env"]["PILOT_NONINTERACTIVE_PRIVILEGES"] == "1"
@@ -72,21 +90,25 @@ def test_explicit_child_environment_keeps_task_launch_identity(monkeypatch) -> N
 
 def test_sudo_command_keeps_controlling_terminal() -> None:
     """sudo must not be setsid'd away from the tty it caches credentials against."""
-    from pilot.utils import _start_process
-
-    with patch("pilot.utils.subprocess.Popen", return_value=MagicMock()) as popen:
-        _start_process(["sudo", "mkdir", "-p", "/opt/x"], None, None, False)
+    with patch("pilot.internal.command.subprocess.Popen", return_value=MagicMock()) as popen:
+        Command(["sudo", "mkdir", "-p", "/opt/x"]).start()
 
     assert popen.call_args.kwargs["start_new_session"] is False
 
 
 def test_non_privileged_command_starts_new_session() -> None:
-    from pilot.utils import _start_process
-
-    with patch("pilot.utils.subprocess.Popen", return_value=MagicMock()) as popen:
-        _start_process(["mkdir", "-p", "/opt/x"], None, None, False)
+    with patch("pilot.internal.command.subprocess.Popen", return_value=MagicMock()) as popen:
+        Command(["mkdir", "-p", "/opt/x"]).start()
 
     assert popen.call_args.kwargs["start_new_session"] is True
+
+
+def test_timeout_kills_a_child_that_does_not_lead_its_process_group(monkeypatch) -> None:
+    monkeypatch.setattr(Command, "is_sudo", property(lambda self: True))
+    started = time.monotonic()
+    with pytest.raises(CommandError, match="timed out"):
+        run_command([sys.executable, "-c", "import time; time.sleep(60)"], timeout=0.2)
+    assert time.monotonic() - started < 3
 
 
 def test_failure_reports_stdout_when_stderr_is_empty() -> None:

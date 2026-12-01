@@ -2,6 +2,7 @@
 import { Button, Dialog, ErrorMessage, TabButtons } from 'frappe-ui'
 import { computed, ref, watch } from 'vue'
 
+import EmptyState from '@/components/common/EmptyState.vue'
 import Table from '@/components/common/Table.vue'
 import DatabasePanel from '@/components/database/DatabasePanel.vue'
 import PerformanceSchemaNotice from '@/components/database/PerformanceSchemaNotice.vue'
@@ -9,10 +10,11 @@ import PerformanceSchemaNotice from '@/components/database/PerformanceSchemaNoti
 import { apiErrorMessage, hasApiError } from '@/api/client'
 import { databaseApi } from '@/api/database'
 import { formatCount, formatMilliseconds } from '@/utils/format'
-import type { PerformanceSection } from '@/types/database'
+import type { PerformanceSection, SlowQueryReport } from '@/types/database'
 import { errorMessage } from '@/utils/error'
 
 interface Props {
+  active?: boolean
   site?: string
   badge?: string
   enabled?: boolean
@@ -28,6 +30,7 @@ interface Column {
 type PerformanceRow = PerformanceSection['data'][number]
 
 const props = withDefaults(defineProps<Props>(), {
+  active: false,
   site: '',
   badge: '',
   enabled: false,
@@ -37,9 +40,10 @@ const props = withDefaults(defineProps<Props>(), {
 
 const pageSize = 20
 
-const tab = ref('time_consuming_queries')
+const tab = ref('slow_queries')
 
 const rows = ref<PerformanceRow[]>([])
+const slowReport = ref<SlowQueryReport | null>(null)
 const hasNextPage = ref(false)
 const loading = ref(false)
 const error = ref('')
@@ -59,11 +63,19 @@ const averageTimeOf = (row: PerformanceRow) => ('average_time_ms' in row ? row.a
 const queryOf = (row: PerformanceRow) => ('query' in row ? (row.query ?? '') : '')
 
 const tabOptions = [
+  { label: 'Slow queries', value: 'slow_queries' },
   { label: 'Time consuming', value: 'time_consuming_queries' },
   { label: 'Full table scans', value: 'full_table_scan_queries' },
 ]
 
 const columnsByTab: Record<string, Column[]> = {
+  slow_queries: [
+    { key: 'rows_examined', label: 'Rows Examined' },
+    { key: 'rows_sent', label: 'Rows Sent' },
+    { key: 'calls', label: 'Calls' },
+    { key: 'duration_seconds', label: 'Duration' },
+    { key: 'query', label: 'Query' },
+  ],
   time_consuming_queries: [
     { key: 'percent', label: 'Percentage' },
     { key: 'calls', label: 'Calls' },
@@ -80,10 +92,32 @@ const columnsByTab: Record<string, Column[]> = {
 
 const columns = computed(() => withSite(columnsByTab[tab.value]))
 
+const isSlowTab = computed(() => tab.value === 'slow_queries')
+
+const slowEmptyState = computed(() =>
+  slowReport.value?.log_path
+    ? {
+        title: 'No slow queries',
+        description: `None over ${slowReport.value.long_query_time}s in the recent slow log`,
+      }
+    : {
+        title: 'Slow query log is off',
+        description: 'Restart the database so MariaDB writes slow queries to a file Pilot can read.',
+      },
+)
+
+const loadSlowQueries = async () => {
+  const result = await databaseApi.slowQueries(props.site)
+  if (hasApiError(result)) throw new Error(apiErrorMessage(result, 'Could not load slow queries.'))
+  slowReport.value = result
+  loaded.value = true
+}
+
 const load = async (offset = 0) => {
   loading.value = true
   error.value = ''
   try {
+    if (isSlowTab.value) return await loadSlowQueries()
     const result = await databaseApi.performanceReport(tab.value, props.site, pageSize, offset)
     if (hasApiError(result)) {
       throw new Error(apiErrorMessage(result, 'Could not load the query report.'))
@@ -111,28 +145,58 @@ const openQuery = ref('')
 
 <template>
   <DatabasePanel
-    title="SQL Query Analysis"
-    subtitle="Check the concerning queries that might be affecting your database performance"
+    :active="active"
     :badge="badge"
     :loading="loading"
     @open="load()"
     @refresh="load()"
   >
-    <ErrorMessage v-if="error" :message="error" class="m-4" />
+    <template #start>
+      <TabButtons v-model="tab" :options="tabOptions" size="sm" />
+    </template>
+
+    <ErrorMessage v-if="error" :message="error" />
+
+    <template v-else-if="isSlowTab">
+      <Table v-if="slowReport?.queries.length" height="flex-1" :columns="columns" :rows="slowReport.queries">
+        <template #database="{ row }">{{ siteLabel(row.database) }}</template>
+        <template #rows_examined="{ row }">{{ formatCount(row.rows_examined) }}</template>
+        <template #rows_sent="{ row }">{{ formatCount(row.rows_sent) }}</template>
+        <template #calls="{ row }">{{ formatCount(row.calls) }}</template>
+        <template #duration_seconds="{ row }">
+          {{ formatMilliseconds(row.duration_seconds * 1000) }}
+        </template>
+        <template #query="{ row }">
+          <button type="button" class="max-w-md text-left truncate" @click="openQuery = row.example">
+            {{ row.query }}
+          </button>
+        </template>
+      </Table>
+
+      <EmptyState
+        v-else
+        icon="lucide-turtle"
+        :title="slowEmptyState.title"
+        :description="slowEmptyState.description"
+        :bordered="false"
+        class="flex-1 justify-center pb-16"
+      />
+    </template>
 
     <template v-else>
-      <div class="px-4 pb-3">
-        <TabButtons v-model="tab" :options="tabOptions" size="sm" />
-      </div>
-
       <PerformanceSchemaNotice v-if="!enabled" />
 
-      <p v-else-if="!rows.length" class="py-10 border-t border-outline-gray-2 text-ink-gray-5 text-sm text-center">
-        No results to display
-      </p>
+      <EmptyState
+        v-else-if="!rows.length"
+        icon="lucide-scan-search"
+        :title="tab === 'full_table_scan_queries' ? 'No full table scans' : 'No queries yet'"
+        :description="tab === 'full_table_scan_queries' ? 'No query has read a whole table' : 'Nothing recorded since the server started'"
+        :bordered="false"
+        class="flex-1 justify-center pb-16"
+      />
 
       <template v-else>
-        <Table class="px-4" height="max-h-96" :columns="columns" :rows="rows">
+        <Table height="flex-1" :columns="columns" :rows="rows">
           <template #database="{ row }">{{ siteLabel(row.database) }}</template>
           <template #percent="{ row }">{{ percentOf(row).toFixed(1) }}%</template>
           <template #calls="{ row }">{{ formatCount(callsOf(row)) }}</template>
@@ -152,7 +216,7 @@ const openQuery = ref('')
           </template>
         </Table>
 
-        <div class="flex justify-end px-4 pb-4">
+        <div class="flex justify-end">
           <Button v-if="hasNextPage" :loading="loading" @click="load(rows.length)">
             Load more
           </Button>
@@ -168,7 +232,7 @@ const openQuery = ref('')
     @update:model-value="openQuery = ''"
   >
     <pre
-      class="bg-surface-gray-2 p-3 border rounded-6 border-outline-gray-1 text-ink-gray-7 text-sm whitespace-pre-wrap"
+      class="bg-surface-gray-2 p-3 border rounded-6 border-outline-gray-1 text-ink-gray-7 text-base whitespace-pre-wrap"
       >{{ openQuery }}</pre
     >
   </Dialog>

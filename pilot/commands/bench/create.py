@@ -12,6 +12,9 @@ class NewCommand(Command):
     bench_mode: ClassVar[BenchMode] = BenchMode.NONE
 
     bench_name: Annotated[str, Arg(help="Name for the new bench.", metavar="name")]
+    frappe_branch: Annotated[
+        str | None, Arg(help="Frappe branch to use (default: version-16).")
+    ] = None
     target_directory: Annotated[Path | None, Arg(cli=False)] = None
     process_manager: Annotated[str, Arg(cli=False)] = ""
     admin_domain: Annotated[
@@ -35,16 +38,18 @@ class NewCommand(Command):
     def __post_init__(self) -> None:
         if self.target_directory is not None:
             return
-        from pilot.utils import cli_root
+        from pilot.core.server import Server
 
-        self.target_directory = cli_root() / "benches" / self.bench_name
+        self.target_directory = Server().root / "benches" / self.bench_name
 
     def run(self) -> None:
+        """Create a bench."""
         from pilot.core.bench import Bench
 
         Bench.create_at(
             self.target_directory,
             self.bench_name,
+            frappe_branch=self.frappe_branch,
             process_manager=self.process_manager,
             admin_domain=self.admin_domain,
             admin_tls=self.admin_tls,

@@ -1,4 +1,4 @@
-import { request } from '@/api/client'
+import { request, unwrap } from '@/api/client'
 import type {
   ActionStatus,
   BinlogFile,
@@ -9,8 +9,10 @@ import type {
   DatabaseSite,
   DatabaseSize,
   ExecutedQuery,
+  DeadlockReport,
   LockWaitRow,
   PerformanceSection,
+  SlowQueryReport,
   TableSchema,
   TableSize,
   UnsupportedDatabaseDiagnostics,
@@ -34,6 +36,18 @@ export const databaseApi = {
 
   lockWaitRows: (site = ''): Promise<LockWaitRow[]> =>
     request.get('database/lockwaits', { searchParams: site ? { site } : {} }).json(),
+
+  deadlocks: (site = '', range: { since?: string; until?: string } = {}): Promise<DeadlockReport> =>
+    request
+      .get('database/deadlocks', {
+        searchParams: Object.fromEntries(
+          Object.entries({ site, ...range }).filter(([, value]) => value),
+        ) as Record<string, string>,
+      })
+      .json(),
+
+  slowQueries: (site = ''): Promise<SlowQueryReport> =>
+    request.get('database/slow-queries', { searchParams: site ? { site } : {} }).json(),
 
   size: (site = ''): Promise<DatabaseSize> =>
     request.get('database/size', { searchParams: site ? { site } : {} }).json(),
@@ -64,14 +78,16 @@ export const databaseApi = {
 
   configurations: {
     list: (): Promise<DatabaseConfigurationSnapshot> =>
-      request.get('database/configurations').json(),
+      unwrap(request.get('database/configurations').json()),
     set: (variable: string, value: unknown, idempotencyKey: string): Promise<TaskPayload> =>
-      request
-        .post(`database/configurations/${encodeURIComponent(variable)}`, {
-          json: { value },
-          headers: { 'Idempotency-Key': idempotencyKey },
-        })
-        .json(),
+      unwrap(
+        request
+          .post(`database/configurations/${encodeURIComponent(variable)}`, {
+            json: { value },
+            headers: { 'Idempotency-Key': idempotencyKey },
+          })
+          .json<TaskPayload>(),
+      ),
   },
 
   quickActions: {
@@ -100,6 +116,13 @@ export const databaseApi = {
       request
         .post('database/quick-actions/max-connections', {
           json: { max_connections: maxConnections },
+          headers: { 'Idempotency-Key': idempotencyKey },
+        })
+        .json(),
+    setMemoryShare: (memoryShare: number, idempotencyKey: string): Promise<TaskPayload> =>
+      request
+        .post('database/quick-actions/memory-share', {
+          json: { memory_share: memoryShare },
           headers: { 'Idempotency-Key': idempotencyKey },
         })
         .json(),

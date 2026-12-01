@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,8 +11,15 @@ import pytest
 from pilot.config import AppConfig
 from pilot.core.app import App
 from pilot.core.app.repository import AppRepository
+from pilot.core.bench import Bench
 from pilot.exceptions import AppValidationError, BenchError
 from tests.pilot.commands.test_commands import make_bench
+
+
+@pytest.fixture(autouse=True)
+def initialised_bench(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These benches have no environment; App.install refuses an uninitialised bench."""
+    monkeypatch.setattr(Bench, "is_initialized", property(lambda self: True))
 
 
 def _write_app_tree(path: Path, module: str) -> None:
@@ -29,7 +37,7 @@ def _cloner(module: str, seen: list[Path]):
     """Stand in for the git clone, one level below App.clone so its staging
     logic still runs."""
 
-    def clone(self: AppRepository) -> None:
+    def clone(self: AppRepository, on_progress: Callable[[str], None]) -> None:
         seen.append(self.app.path)
         _write_app_tree(self.app.path, module)
 
@@ -95,7 +103,7 @@ def test_install_stages_an_already_cloned_app_instead_of_re_cloning(tmp_path: Pa
     bench.create_directories()
     _write_app_tree(bench.apps_path / "myapp", "myapp")
 
-    def unexpected_clone(self: AppRepository) -> None:
+    def unexpected_clone(self: AppRepository, on_progress: Callable[[str], None]) -> None:
         raise AssertionError("an app already in apps/ must not be re-cloned")
 
     validated_at = []
@@ -217,3 +225,36 @@ def test_promote_refuses_to_overwrite_an_existing_app(tmp_path: Path) -> None:
 
     with pytest.raises(BenchError, match="already exists"):
         staged.promote()
+
+
+def test_install_refuses_a_symlinked_checkout_and_leaves_it_alone(tmp_path: Path) -> None:
+    bench = make_bench(tmp_path / "bench")
+    bench.create_directories()
+    checkout = tmp_path / "src" / "myapp"
+    _write_app_tree(checkout, "myapp")
+    (bench.apps_path / "myapp").symlink_to(checkout)
+
+    with (
+        patch("subprocess.run") as run,
+        patch("subprocess.Popen") as popen,
+        pytest.raises(BenchError, match="is linked to"),
+    ):
+        _make_app(bench, "myapp").install(commit="a" * 40)
+    with pytest.raises(BenchError, match="is linked to"):
+        _make_app(bench, "myapp").checkout_commit("a" * 40)
+
+    run.assert_not_called()
+    popen.assert_not_called()
+    assert (bench.apps_path / "myapp").resolve() == checkout
+    assert not (bench.staging_path / "myapp").exists()
+
+
+def test_install_refuses_an_uninitialised_bench_before_cloning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Bench, "is_initialized", property(lambda self: False))
+    bench = make_bench(tmp_path)
+    app = _make_app(bench, "helpdesk")
+
+    with patch.object(AppRepository, "clone") as clone, pytest.raises(BenchError, match="not initialised"):
+        app.install()
+
+    clone.assert_not_called()

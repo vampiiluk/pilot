@@ -3,9 +3,22 @@ from __future__ import annotations
 from typing import NotRequired, TypedDict
 
 
+class GitHubAppAccount(TypedDict):
+    account: str
+    repositories: list[str]
+
+
+class CentralGitHub(TypedDict):
+    available: bool
+    connections: list[GitHubAppAccount]
+    error: NotRequired[str]
+
+
 class GitConnection(TypedDict):
     connected: bool
     providers: dict[str, str]
+    auth_type: NotRequired[str]
+    central: NotRequired[CentralGitHub]
     provider: NotRequired[str | None]
     username: NotRequired[str]
     token_preview: NotRequired[str]
@@ -22,11 +35,21 @@ class GitRepository(TypedDict):
     clone_url: str
 
 
+class GitConnectionAttempt(TypedDict):
+    url: str
+
+
 class GitBranches(TypedDict):
     branches: list[str]
     default_branch: str
 
 
+class BranchCommit(TypedDict):
+    sha: str
+    message: str
+
+
 class ResolvedApp(TypedDict):
     name: str
     description: str
+    commit: BranchCommit | None

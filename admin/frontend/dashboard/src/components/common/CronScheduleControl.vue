@@ -224,7 +224,7 @@ defineExpose({ disabled, currentScheduleLabel, loading, enable })
   <div>
     <div class="flex sm:flex-row flex-col sm:justify-between sm:items-center gap-3">
       <div v-if="!titleless">
-        <p class="font-medium text-ink-gray-8 text-sm">{{ title }}</p>
+        <p class="text-ink-gray-8 text-base-medium">{{ title }}</p>
         <p class="mt-0.5 text-ink-gray-5 text-sm">
           <template v-if="disabled">{{ disabledHint }}</template>
           <template v-else>{{ enabledHint }}</template>
@@ -252,9 +252,10 @@ defineExpose({ disabled, currentScheduleLabel, loading, enable })
   <!-- Custom schedule dialog -->
   <Dialog v-model="showCustomDialog" :title="`Custom ${noun} schedule`" size="sm">
     <div class="space-y-4">
-      <Select label="Frequency" v-model="schedFrequency" :options="FREQ_OPTIONS" class="w-full" />
+      <Select side="bottom" label="Frequency" v-model="schedFrequency" :options="FREQ_OPTIONS" class="w-full" />
 
       <Select
+        side="bottom"
         v-if="schedFrequency === 'weekly'"
         label="Day of week"
         v-model="schedWeekday"
@@ -263,6 +264,7 @@ defineExpose({ disabled, currentScheduleLabel, loading, enable })
       />
 
       <Select
+        side="bottom"
         v-if="schedFrequency === 'monthly'"
         label="Day of month"
         v-model="schedMonthDay"
@@ -270,7 +272,7 @@ defineExpose({ disabled, currentScheduleLabel, loading, enable })
         class="w-full"
       />
 
-      <Select label="Time" v-model.number="schedHourPick" :options="hourOptions" class="w-full" />
+      <Select side="bottom" label="Time" v-model.number="schedHourPick" :options="hourOptions" class="w-full" />
 
       <p v-if="retentionHint" class="text-ink-gray-4 text-p-sm">{{ retentionHint }}</p>
       <ErrorMessage v-if="error" :message="error" />
@@ -288,7 +290,7 @@ defineExpose({ disabled, currentScheduleLabel, loading, enable })
 
   <!-- Disable confirmation -->
   <Dialog v-model="showDisableConfirm" :title="`Disable ${noun}`" size="sm">
-    <p class="text-ink-gray-7 text-sm">{{ disableBody }}</p>
+    <p class="text-ink-gray-7 text-p-base">{{ disableBody }}</p>
     <template #actions>
       <div class="flex justify-end gap-2">
         <Button variant="ghost" @click="showDisableConfirm = false">Cancel</Button>

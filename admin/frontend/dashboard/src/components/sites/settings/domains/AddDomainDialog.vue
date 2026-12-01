@@ -17,6 +17,7 @@ const DNS_RECORD_COLUMNS = [
 
 interface Props {
   siteName: string
+  emailRequired?: boolean
 }
 
 interface DnsRecordGroup {
@@ -31,6 +32,7 @@ const show = defineModel({ default: false })
 
 const step = ref('input')
 const domain = ref('')
+const email = ref('')
 const error = ref('')
 const continuing = ref(false)
 const adding = ref(false)
@@ -41,6 +43,7 @@ watch(show, (open) => {
   if (!open) return
   step.value = 'input'
   domain.value = ''
+  email.value = ''
   error.value = ''
   dnsRecordGroups.value = []
 })
@@ -76,7 +79,7 @@ const confirmAdd = async () => {
   error.value = ''
   adding.value = true
   try {
-    const data = await sitesApi.domains.add(props.siteName, domain.value.trim())
+    const data = await sitesApi.domains.add(props.siteName, domain.value.trim(), email.value.trim())
     if (!data.task_id) {
       error.value = apiErrorMessage(data, 'Failed to add domain.')
       return
@@ -94,7 +97,7 @@ const confirmAdd = async () => {
 <template>
   <Dialog v-model="show" title="Use your own domain" size="2xl">
     <template v-if="step === 'input'">
-      <p class="text-ink-gray-7 text-p-sm">
+      <p class="text-ink-gray-7 text-p-base">
         To add a custom domain, you must already own it. If you don't have one, buy it and come back
         here.
       </p>
@@ -106,9 +109,25 @@ const confirmAdd = async () => {
         @keydown.enter="continueAdd"
       >
         <template #label>
-          <span class="text-sm">Domain</span>
+          <span class="text-base">Domain</span>
         </template>
       </TextInput>
+
+      <TextInput
+        v-if="emailRequired"
+        v-model="email"
+        type="email"
+        placeholder="you@example.com"
+        class="mt-4 w-full"
+        @keydown.enter="continueAdd"
+      >
+        <template #label>
+          <span class="text-base">Let's Encrypt email</span>
+        </template>
+      </TextInput>
+      <p v-if="emailRequired" class="mt-1.5 text-ink-gray-5 text-p-xs">
+        Required to issue and renew the domain's certificate.
+      </p>
 
       <ErrorMessage v-if="error" :message="error" class="mt-2" />
       <div class="flex justify-end gap-2 mt-4">
@@ -116,7 +135,7 @@ const confirmAdd = async () => {
         <Button
           variant="solid"
           :loading="continuing"
-          :disabled="!domain.trim()"
+          :disabled="!domain.trim() || (emailRequired && !email.trim())"
           @click="continueAdd"
         >
           Continue
@@ -126,7 +145,7 @@ const confirmAdd = async () => {
 
     <template v-else>
       <template v-if="dnsRecordGroups.length">
-        <p class="text-ink-gray-7 text-p-sm">
+        <p class="text-ink-gray-7 text-p-base">
           <template v-if="dnsRecordGroups.length > 1">
             Add <span class="font-medium text-ink-gray-8">either one</span> of these records at your
             domain provider.
@@ -136,7 +155,7 @@ const confirmAdd = async () => {
         </p>
 
         <div v-for="(group, i) in dnsRecordGroups" :key="group.type" class="mt-3">
-          <p class="font-medium text-ink-gray-7 text-sm">
+          <p class="text-ink-gray-7 text-base-medium">
             {{ dnsRecordGroups.length > 1 ? `Option ${i + 1}: ${group.type} record` : `${group.type} record` }}
           </p>
 

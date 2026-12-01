@@ -17,7 +17,7 @@ This separation lets Pilot stop safely, show a useful failure later, and continu
 `MigrationOperation` is the durable source of truth. It records:
 
 - whether this is an app update or a standalone site migration;
-- the selected apps, repository URLs, and original and updated commit SHAs;
+- the selected apps, repository URLs, original and updated commit SHAs, and whether each app needs a migrate;
 - the sites, in migration order;
 - each site's backup and migration status;
 - the current workflow state;
@@ -48,6 +48,7 @@ Tasks are small workers. Each task performs one job and then stops:
 | `RevertSiteTask` | Restore one site's database and clear its cache |
 | `RestartServicesTask` | Restart services to finish a restore |
 | `BypassPatchTask` | Mark one confirmed failing patch as completed |
+| `DismissMigrationTask` | Close a failed operation without recovering it |
 
 A task owns execution details such as output, cancellation, and success or failure. It does not own the overall migration state.
 
@@ -73,15 +74,33 @@ completed
 
 A standalone site migration uses the same workflow but skips the app-update step. It runs in place: it takes no safeguard backup, so it cannot be reverted. A branch switch also uses this workflow, and it does take the safeguard backups.
 
-
 Before the first task is queued, Pilot:
 
-1. records every site's maintenance and scheduler settings;
-2. puts every affected site into maintenance mode;
+1. records each migrating site's maintenance and scheduler settings;
+2. puts those sites into maintenance mode;
 3. saves the operation;
-4. queues the first backup task.
+4. queues the first task.
 
-Putting all sites into maintenance mode first prevents writes while the bench is partly updated.
+Putting the sites into maintenance mode first prevents writes while the bench is partly updated.
+
+Maintenance mode also stops each site's scheduler, but jobs that are already queued or running continue. Before a site's backup, before the app update, and before a site's migrate, Pilot runs Frappe's `ready-for-migration` for the site until it reports no queued or running job, for up to 300 seconds. This is what Frappe Cloud does before it migrates a site. If the jobs do not finish in time, the operation goes to `needs_attention` before the step starts, so a retry runs the same step again. Pilot skips the wait while the workload is stopped, because then no worker runs jobs.
+
+Frappe reads a site's config again only after 60 seconds. So before the first step, Pilot restarts web once, and web stops serving the sites at once. When Pilot turns maintenance mode off, it restarts web again, so the sites answer at once instead of up to 60 seconds later. Under systemd, the web socket stays open during restart and queues new requests. Supervisor and older lite-mode runners briefly refuse requests while web starts.
+
+If either web restart fails, the task fails and the operation pauses for Retry. A failed restart cannot be treated as a completed maintenance change.
+
+### Which Sites Are Migrated
+
+An update backs up and migrates sites only when an app change needs a migrate. When the update is created, Pilot compares each app's installed commit with its target commit. An app needs a migrate when the diff changes any of these, the same rule Frappe Cloud uses:
+
+- `<app>/patches.txt`
+- `<app>/hooks.py`
+- `<app>/fixtures/`
+- `<app>/<module>/custom/`
+- a doctype-style JSON file, `<app>/<module>/<type>/<name>/<name>.json`
+- `frappe/geo/languages.json`
+
+When Pilot cannot read the diff, it assumes a migrate is needed. When any selected app needs a migrate, every affected site is backed up and migrated. When none does, the update only updates the apps, rebuilds the assets, and restarts the services, and the update dialog hides the backup option. Each app records the result in `has_migrate_changes`. The rule is in `AppRepository.has_migrate_changes`.
 
 ## How the State Machine Works
 
@@ -134,7 +153,9 @@ each, mirroring `backing_up`/`updating`/`migrating` in the forward flow. A
 failure in any of them moves to `revert_failed`; resuming re-enters whichever
 sub-phase has unfinished checkpointed work.
 
-`completed` and `reverted` are terminal states. They no longer appear as the current unresolved migration.
+`needs_attention` and `revert_failed` can also move to `dismissed` (see Dismiss below). `backing_up` can move to `stopped` (see Stop below).
+
+`completed`, `reverted`, `dismissed`, and `stopped` are terminal states. They no longer appear as the current unresolved migration.
 
 ## Per-Site Progress
 
@@ -197,6 +218,12 @@ database.sql.gz
 site_config.json
 ```
 
+MariaDB migration dumps use gzip level 6, on the disk and in S3. Set `gzip_level` under `[migration_backup]` in `bench.toml` to change it: a higher level makes smaller dumps and a slower backup. Levels 1 through 9 are supported.
+
+Pilot runs local MariaDB table dumps on half the available CPUs, with at least one and at most four concurrent dumps. For a database account that allows only one connection, set `workers = 1` in the same table. The setting accepts a positive integer and caps the number of concurrent dumps. S3 dumps always run one at a time. Whenever dumps run serially, the first failure stops the backup before Pilot starts another table.
+
+When the bench has an S3 bucket and `[s3] upload_migration_backups` is on (the default), MariaDB table dumps do not go to the disk. Pilot ignores the setting when the bucket is not configured. Each dump streams gzip-compressed to `sites/<site>/migration_backups/<operation-id>/<table>.sql.gz` in the bucket. Only `previous_tables.json`, `site_config.json`, and `offsite.json` (bucket and key prefix) stay in `.migrate/`. The disk check before an update then counts only the sites that back up locally. A dump that fails part way deletes its object. Restore checks that every required object exists. Then it streams each dump from the bucket through gunzip into the database client, so restore also needs no disk space. A restore that stops part way is safe to run again, because each dump drops and recreates its table. Discard and a new snapshot delete the objects. SQLite and PostgreSQL backups stay local. To keep the dumps on the disk, turn the setting off in Settings > Bench, or set `upload_migration_backups = false` under `[s3]`.
+
 Frappe creates these full backups with explicit paths inside `.migrate/`. Backup include/exclude settings are ignored so the safeguard always covers the whole database. Files remain excluded.
 
 The snapshot service checks that the requesting operation is the only unresolved operation that owns the site. This prevents a later workflow from erasing an earlier workflow's recovery data.
@@ -207,11 +234,15 @@ Migration snapshots are separate from normal user backups. They are not shown in
 
 ### Backup failure
 
-Pilot stops before updating code, records the failed site, and restores every site's original maintenance and scheduler settings.
+Before an operation with safeguards starts, Pilot adds up every site's predicted database backup size (see [Scheduled Backups](configuration.md#scheduled-backups)) and refuses the operation when the bench disk cannot hold them and still keep 500 MB free for the system. No site enters maintenance mode, and the Admin API answers `507 insufficient_disk_space`.
+
+Pilot stops before updating code, records the failed site, and restores every site's original maintenance and scheduler settings. Retry takes fresh backups of every site because the sites can receive new writes while the operation is paused. A branch switch is the exception: it changes the app code before its backups, so its sites stay in maintenance mode until a retry migrates them or the user dismisses the operation.
 
 ### Update or migration failure
 
 Pilot moves the operation to `needs_attention`. Sites remain protected while the user investigates or chooses a recovery action.
+
+Update, migrate, and recovery tasks cannot be cancelled once they run; only a queued one can. A backup, update or migrate task that is cancelled, or whose process dies, has the same result: its failure callback moves the operation to `needs_attention` with the diagnosis "The task stopped before it finished", so the user can retry, restore, or dismiss it. A stopped backup also restores the sites' maintenance settings. The callback does nothing when the task had already queued the next task.
 
 Every app is checked out to its target revision first, then validated as a group, before anything is installed or built.
 A failure there means no app has been reinstalled yet, so `RevertAppsTask` only has commits to check back out. See
@@ -240,14 +271,14 @@ To recognize a new failure:
 
 `resolver_id` is reserved for a future suggestion lookup: once populated, it will key
 into a table of human-readable remediation text per `failure_kind`, shown next to
-`diagnosis.message` in `MigrationDetail.vue`. It is not read anywhere yet, so setting
+`diagnosis.message` in `UpdateDetail.vue`. It is not read anywhere yet, so setting
 it today has no visible effect — leave it `None` until that lookup exists.
 
 ## Recovery Actions
 
 ### Retry
 
-Retry changes `needs_attention` to `retrying`, resets only the failed unit to pending, and returns to the failed phase.
+Retry changes `needs_attention` to `retrying` and returns to the failed phase. It resets every backup to pending after a backup-phase failure; otherwise it resets only the failed unit.
 
 Successful sites are not migrated again. If the retry succeeds, Pilot continues with the remaining pending sites.
 
@@ -265,12 +296,26 @@ The normal update form never enables broad `--skip-failing` behavior.
 
 The Admin API calls this action **Restore**. Internally, the current task and state names use **revert**. Restore runs as its own task chain, one task per unit of work, the same way the forward update/migrate flow does:
 
-1. `RevertMigrationTask` checks that every required safeguard exists, then arms the chain.
+1. `RevertMigrationTask` checks that every migrated site has a backup, then arms the chain.
 2. `RevertAppsTask` returns selected apps to their captured commits, reinstalls dependencies, and rebuilds assets.
 3. `RevertSiteTask` runs once per migrated site: selectively restores MariaDB tables (or restores the whole SQLite/PostgreSQL database) and removes tables created by the migration, then clears that site's cache.
 4. `RestartServicesTask` restores maintenance and scheduler settings, restarts services, and marks the operation `reverted`.
 
 Each step is checkpointed in `revert_checkpoints` (`apps`, `site:<name>` per site, `restarted`). A failure moves the operation to `revert_failed`; a later Restore resumes from whichever checkpoint is still unset instead of repeating finished work.
+
+Before importing MariaDB tables, Restore checks that the saved table inventory is valid and every required table dump exists. A missing inventory or dump stops Restore before database changes. Repair the recovery files, then use Restore again.
+
+Restore skips an app that was removed from the bench after the update and a site that was dropped after the failure. Neither has anything left to restore.
+
+Restore is offered (`can_restore`) when the operation changed something and every site that the migrate reached has a backup. A site still waiting to migrate needs no backup. So when a backup fails after a branch switch, Restore returns the app to its old branch, skips the database restores, and restarts the services. An operation that changed nothing, such as an update whose backup failed before the code changed, offers only Retry and Dismiss.
+
+### Dismiss
+
+Dismiss closes an operation in `needs_attention` or `revert_failed` that nobody will recover, for example after the user fixed the bench by hand. `DismissMigrationTask` restarts every process on the app code now on disk, as Complete and Restore do, restores each site's maintenance and scheduler settings, deletes the recovery snapshots, records the decision, and moves the operation to `dismissed`. The record stays as history, and new updates are no longer blocked. Dismiss does not change app code or site data. When the restart fails, the operation stays open so the user can dismiss again.
+
+### Stop
+
+Stop ends a migration while it takes backups, before it changes any code or site. It is refused in any other state, and for a site migration whose app code a branch switch already changed (`can_stop` is false). Stop writes a `<operation-id>.stop` marker next to the operation record and cancels the running backup task. The backup task's cancel callback, or the chain when it next calls `enqueue_next`, then restores each site's maintenance settings, deletes the backups taken so far, and moves the operation to `stopped`. If the chain already started the update, stop withdraws the marker and returns `409`.
 
 ## Admin API and UI
 
@@ -287,13 +332,15 @@ GET  /migrations/<operation-id>
 POST /migrations/<operation-id>/actions/retry
 POST /migrations/<operation-id>/actions/restore
 POST /migrations/<operation-id>/actions/bypass-patch
+POST /migrations/<operation-id>/actions/dismiss
+POST /migrations/<operation-id>/actions/stop
 ```
 
 Starting an update or standalone migration returns both an operation identity and a task ID. The Admin UI navigates to the migration detail page because the operation—not the first task—is the long-lived workflow.
 
 The global migration status button shows unresolved failures before active work, and active work before ordinary update availability.
 
-The list page filters by status through five tabs — All, Running, Attention, Completed, Reverted — held in the `status` query parameter so a filtered view survives a reload. Running covers every in-flight state and Attention covers both `needs_attention` and `revert_failed`, groupings the `status` API parameter cannot express because it matches one state exactly; the list therefore filters client-side over the page it already fetched.
+The list page filters by status through five tabs — All, Running, Attention, Completed, Closed — held in the `status` query parameter (`all`, `active`, `attention`, `completed`, `closed`) so a filtered view survives a reload. Running covers every in-flight state, Attention covers `needs_attention` and `revert_failed`, and Closed covers `reverted`, `dismissed` and `stopped`. The `status` API parameter cannot express these groups because it matches one state exactly, so the list filters client-side over the page it already fetched. The groups are `FILTER_STATES` in `utils/updateFormat.ts`.
 
 The detail page groups the chain into a Server section and a Sites section, split on whether a `task_logs` entry names a site: bench-level tasks (`update`, `revert-apps`, `restart-services`) on one side, per-site ones under their site row on the other. Every entry carries the task's own `status`, which is how the UI marks the attempt that failed; it is `null` only when the task is no longer readable. The Target Apps card shows the original and updated commit and offers a GitHub comparison link when the app uses a GitHub repository.
 
@@ -302,11 +349,12 @@ The detail page groups the chain into a Server section and a Sites section, spli
 ```text
 pilot/core/bench/migration/
   operation.py    workflow behavior and durable operation data
+  recovery.py     stop, retry, skip patch, restore, and dismiss actions
   state.py        states, allowed transitions, and next-step selection
   store.py        atomic JSON persistence and operation lookup
   diagnosis.py    migration-output classification
 
-pilot/core/site/migration_backup.py
+pilot/core/site/backups/migration.py
   private per-table snapshot and restore service
 
 pilot/tasks/
@@ -323,8 +371,11 @@ pilot/tasks/
 admin/backend/api/v1/migrations.py
   migration history, detail, and recovery endpoints
 
-admin/frontend/dashboard/src/pages/migrations/
-  migration history and detail pages
+admin/frontend/dashboard/src/pages/updates/
+  update history (Updates.vue) and detail (UpdateDetail.vue) pages
+
+admin/frontend/dashboard/src/components/updates/UpdateFlow.vue
+  the stage and per-site progress view on the detail page
 ```
 
 When debugging, start with the operation JSON and its current state. Then follow the latest task ID for execution output.

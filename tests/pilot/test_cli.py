@@ -120,6 +120,52 @@ print('\\n'.join(_leaks))
     assert leaked == "", f"discovery imported heavy layers at import time:\n{leaked}"
 
 
+def test_building_the_parser_does_not_import_heavy_layers() -> None:
+    """The parser build runs every command's defaults, so none of them may pull
+    in the admin backend or the config layer: that is CLI startup time."""
+    code = (
+        "import sys\n"
+        "import pilot.internal.cli.registry as registry\n"
+        "registry.build_parser()\n"
+        "heavy = [name for name in ('flask', 'admin.backend.internal.session',"
+        " 'pilot.config', 'pilot.core', 'pilot.managers') if name in sys.modules]\n"
+        "print('\\n'.join(heavy))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    leaked = result.stdout.strip()
+    assert leaked == "", f"parser build imported heavy layers:\n{leaked}"
+
+
+def test_partial_parser_still_lists_every_command() -> None:
+    """A parser built for one command - or an unknown name, which falls back to
+    the full set - still names every command in its usage line, so an error
+    message stays as helpful as before."""
+    for only in ("ls", "nope"):
+        usage = registry.build_parser(only=only).format_usage()
+
+        assert "list-apps" in usage
+        assert "set-admin-domain" in usage
+
+
+def test_parser_for_a_group_builds_that_group() -> None:
+    """A group keeps its own commands, so `pilot setup nginx` still parses."""
+    parser = registry.build_parser(only="setup")
+
+    args = parser.parse_args(["setup", "nginx"])
+    assert args.setup_command == "nginx"
+
+
+def test_requested_command() -> None:
+    assert dispatch.requested_command(["ls"]) == "ls"
+    assert dispatch.requested_command(["--verbose", "ls"]) == "ls"
+    assert dispatch.requested_command(["-y", "setup", "nginx"]) == "setup"
+    # A help or version request needs every command's parser.
+    assert dispatch.requested_command([]) is None
+    assert dispatch.requested_command(["--help"]) is None
+    assert dispatch.requested_command(["--version"]) is None
+
+
 def test_main_dispatches_native_command(monkeypatch: pytest.MonkeyPatch) -> None:
     dispatched = []
     monkeypatch.setattr(sys, "argv", ["pilot", "--bench", "demo", "restart"])
@@ -170,6 +216,28 @@ def test_main_forwards_explicit_frappe_command(monkeypatch: pytest.MonkeyPatch) 
     assert calls == [("demo", ["--site", "site.localhost", "migrate", "--verbose"], True)]
 
 
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_frappe_help_explains_passthrough_without_a_bench(monkeypatch, capsys, flag):
+    monkeypatch.setattr(sys, "argv", ["pilot", "frappe", flag])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "pilot -b NAME frappe --site SITE migrate" in help_text
+    assert "without a '--' separator" in help_text
+
+
+def test_frappe_subcommand_help_is_forwarded(monkeypatch):
+    calls = []
+    monkeypatch.setattr(dispatch, "run_frappe", lambda context, args: calls.append(args))
+    monkeypatch.setattr(sys, "argv", ["pilot", "frappe", "--site", "test.local", "migrate", "--help"])
+
+    cli.main()
+
+    assert calls == [["--site", "test.local", "migrate", "--help"]]
+
+
 def test_main_dispatches_all_benches_without_selecting_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -184,3 +252,33 @@ def test_main_dispatches_all_benches_without_selecting_one(
     cli.main()
 
     assert dispatched == [("restart", "all")]
+
+
+def test_main_keeps_pilot_flags_out_of_the_frappe_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        dispatch, "run_frappe", lambda context, args: calls.append((context.assume_yes, args))
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["pilot", "-b", "demo", "-y", "--site", "s.localhost", "reinstall", "--yes"]
+    )
+
+    cli.main()
+
+    assert calls == [(True, ["--site", "s.localhost", "reinstall", "--yes"])]
+
+
+def test_version_is_pilots_own(capsys: pytest.CaptureFixture[str]) -> None:
+    import pilot
+
+    assert not dispatch.is_frappe_passthrough(["--version"])
+    with pytest.raises(SystemExit):
+        registry.build_parser().parse_args(["--version"])
+
+    assert capsys.readouterr().out.strip() == f"pilot {pilot.__version__}"
+
+
+def test_every_command_group_is_discovered() -> None:
+    names = {(command.group, command.name) for command in registry._discover()}
+
+    assert ("remove", "production") in names

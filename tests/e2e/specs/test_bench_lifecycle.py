@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from flows.admin import (
     create_site,
+    dismiss_onboarding,
     drop_site,
     installed_apps,
     login,
@@ -37,6 +38,7 @@ def test_completes_setup_wizard(bench, page):
                 page,
                 admin_password=bench.admin_password,
                 db_type=DB_TYPE,
+                framework_branch="develop",
             )
     except Exception as err:
         # Attach the failed setup task's output so the failure is diagnosable
@@ -53,6 +55,7 @@ def test_completes_setup_wizard(bench, page):
 
 
 def test_logs_into_admin(bench, page):
+    dismiss_onboarding(page, bench.admin_url, bench.admin_password)
     login(page, bench.admin_url, bench.admin_password)
 
 
@@ -69,7 +72,12 @@ def test_dashboard_specs(bench, browser_name):
     subprocess.run(
         ["npx", "playwright", "test"],
         cwd=DASHBOARD_DIR,
-        env={**os.environ, "E2E_BASE_URL": bench.admin_url, "E2E_ADMIN_PASSWORD": bench.admin_password},
+        env={
+            **os.environ,
+            "E2E_BASE_URL": bench.admin_url,
+            "E2E_ADMIN_PASSWORD": bench.admin_password,
+            "E2E_BENCH_ROOT": str(bench.dir),
+        },
         check=True,
     )
 

@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
 import {
   Button,
   Checkbox,
@@ -8,24 +6,26 @@ import {
   ErrorMessage,
   LoadingText,
   Select,
-  Skeleton,
   Switch,
+  TabList,
+  Tabs,
+  TabTrigger,
   Tooltip,
   toast,
 } from 'frappe-ui'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
+import EmptyState from '@/components/common/EmptyState.vue'
 import Table from '@/components/common/Table.vue'
 import DatabasePanel from '@/components/database/DatabasePanel.vue'
+import DeadlocksPanel from '@/components/database/DeadlocksPanel.vue'
 import IndexAnalysisPanel from '@/components/database/IndexAnalysisPanel.vue'
 import QueryAnalysisPanel from '@/components/database/QueryAnalysisPanel.vue'
-import SizeBreakup from '@/components/database/SizeBreakup.vue'
-import TableSizesDialog from '@/components/database/TableSizesDialog.vue'
+import SizeOverview from '@/components/database/SizeOverview.vue'
 
-import { databaseApi } from '@/api/database'
 import { apiErrorMessage, hasApiError } from '@/api/client'
-import { errorMessage } from '@/utils/error'
-import { formatBytes } from '@/utils/format'
-import { relativeTime } from '@/utils/time'
+import { databaseApi } from '@/api/database'
 import type {
   BinlogFile,
   DatabaseDiagnostics,
@@ -35,6 +35,9 @@ import type {
   LockWaitRow,
   UnsupportedDatabaseDiagnostics,
 } from '@/types/database'
+import { errorMessage } from '@/utils/error'
+import { formatBytes } from '@/utils/format'
+import { relativeTime } from '@/utils/time'
 
 const AUTO_REFRESH_INTERVAL_MS = 2000
 
@@ -52,16 +55,16 @@ const processColumns = [
 
 const lockColumns = [
   { label: '#', key: 'number', class: 'w-10' },
-  { label: 'ID', key: 'id', class: 'w-[8%]' },
-  { label: 'Type', key: 'type', class: 'w-[8%]' },
-  { label: 'Mode', key: 'mode', class: 'w-[8%]' },
-  { label: 'Table', key: 'table', class: 'w-[12%]' },
-  { label: 'Index', key: 'index', class: 'w-[8%]' },
-  { label: 'State', key: 'state', class: 'w-[8%]' },
-  { label: 'Started', key: 'started', class: 'w-[12%]' },
+  { label: 'ID', key: 'id', class: 'w-[7%]' },
+  { label: 'Type', key: 'type', class: 'w-[7%]' },
+  { label: 'Mode', key: 'mode', class: 'w-[6%]' },
+  { label: 'Table', key: 'table', class: 'w-[11%]' },
+  { label: 'Index', key: 'index', class: 'w-[7%]' },
+  { label: 'Started', key: 'started', class: 'w-[11%]' },
   { label: 'Query', key: 'query', class: 'w-[15%]' },
-  { label: 'Rows Locked', key: 'rowsLocked', class: 'w-[9%]' },
-  { label: 'Rows Modified', key: 'rowsModified', class: 'w-[10%]' },
+  { label: 'Locked', key: 'rowsLocked', class: 'w-[6%]' },
+  { label: 'Modified', key: 'rowsModified', class: 'w-[6%]' },
+  { label: 'Blocked by', key: 'blocker' },
 ]
 
 const binlogColumns = [
@@ -74,6 +77,10 @@ const binlogColumns = [
 ]
 
 const route = useRoute()
+const router = useRouter()
+
+const picked = ref(String(route.params.tab || 'size'))
+const openedSections = new Set<string>()
 
 const loading = ref(false)
 const error = ref('')
@@ -103,7 +110,6 @@ const binlogsError = ref('')
 const size = ref<DatabaseSize | null>(null)
 const sizeLoading = ref(false)
 const sizeError = ref('')
-const showTableSizes = ref(false)
 
 const killTarget = ref<DatabaseProcess | null>(null)
 const showKillDialog = ref(false)
@@ -138,13 +144,29 @@ const lockRows = computed(() =>
     mode: row.mode,
     table: row.table || '—',
     index: row.index || '—',
-    state: row.state || '—',
-    started: row.started || '—',
+    // UTC from the server, shown in the viewer's time zone.
+    started: row.started
+      ? new Date(row.started).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'medium' })
+      : '—',
     query: truncateQuery(row.query),
     rowsLocked: row.rows_locked ?? '—',
     rowsModified: row.rows_modified ?? '—',
+    blocker: row.blocking_thread_id ? blockingProcess(row) : null,
+    blockerQuery: truncateQuery(row.blocking_query) || 'Idle in transaction',
   })),
 )
+
+// The blocker is often idle inside an open transaction, so it has no query; killing it ends the wait.
+const blockingProcess = (row: LockWaitRow): DatabaseProcess => ({
+  id: row.blocking_thread_id as number,
+  user: null,
+  host: null,
+  database: null,
+  command: null,
+  state: null,
+  duration_seconds: null,
+  query: row.blocking_query,
+})
 
 const binlogRows = computed(() =>
   binlogs.value.map((file, index) => ({
@@ -160,12 +182,16 @@ const binlogRows = computed(() =>
 const killDetails = computed(() => {
   const process = killTarget.value
   if (!process) return []
+  // A blocker picked from the Locks tab carries only its id and query.
   return [
-    { label: 'User', value: process.user || '—' },
-    { label: 'Database', value: process.database || '—' },
-    { label: 'State', value: process.command || '—' },
-    { label: 'Running for', value: formatSeconds(process.duration_seconds) },
-  ]
+    { label: 'User', value: process.user },
+    { label: 'Database', value: process.database },
+    { label: 'State', value: process.command },
+    {
+      label: 'Running for',
+      value: process.duration_seconds === null ? null : formatSeconds(process.duration_seconds),
+    },
+  ].filter((detail) => detail.value)
 })
 
 const killQuery = computed(() => killTarget.value?.query || '')
@@ -195,6 +221,11 @@ const lockColumnsBadge = computed(() =>
 )
 
 // Binary logs are a MariaDB concept; the engine reports no status when it has none.
+const binlogEnabled = computed(() => {
+  const current = diagnostics.value
+  return current?.supported === true && Boolean(current.binlog?.enabled)
+})
+
 const hasBinlogs = computed(() => {
   const current = diagnostics.value
   return current?.supported === true && Boolean(current.binlog)
@@ -210,6 +241,20 @@ const siteOptions = computed(() => [
 ])
 
 const scopeBadge = computed(() => selectedSite.value)
+
+const sections = computed(() => [
+  { value: 'size', label: 'Size', iconLeft: 'lucide-hard-drive' },
+  { value: 'processes', label: 'Processes', iconLeft: 'lucide-activity' },
+  { value: 'locks', label: 'Locks', iconLeft: 'lucide-lock' },
+  ...(configuredEngine.value === 'mariadb'
+    ? [{ value: 'deadlocks', label: 'Deadlocks', iconLeft: 'lucide-swords' }]
+    : []),
+  { value: 'queries', label: 'Queries', iconLeft: 'lucide-scan-search' },
+  { value: 'indexes', label: 'Indexes', iconLeft: 'lucide-list-tree' },
+  ...(hasBinlogs.value
+    ? [{ value: 'binlogs', label: 'Binary logs', iconLeft: 'lucide-scroll-text' }]
+    : []),
+])
 
 const siteByDatabase = computed(() =>
   Object.fromEntries(
@@ -253,7 +298,7 @@ const kill = async () => {
     if (hasApiError(result)) throw new Error(apiErrorMessage(result, 'Could not kill the process.'))
     showKillDialog.value = false
     toast.success(`Killed process ${target.id}`)
-    await loadProcesses()
+    await (picked.value === 'locks' ? loadLockWaits() : loadProcesses())
   } catch (caught) {
     killError.value = errorMessage(caught, 'Could not kill the process.')
   } finally {
@@ -345,6 +390,8 @@ const fetchLockWaits = async () => {
     }
 
     lockWaits.value = Array.isArray(result) ? result : []
+    // Auto refresh only hunts for a lock wait; once one shows, keep it on screen.
+    if (lockWaits.value.length) autoRefreshLocks.value = false
   } catch (caught) {
     if (site !== selectedSite.value) lockWaitsReloadQueued = true
     else lockWaitsError.value = errorMessage(caught, 'Could not load database lock waits.')
@@ -367,11 +414,6 @@ const loadSize = async () => {
   } finally {
     sizeLoading.value = false
   }
-}
-
-const openLockWaits = () => {
-  loadLockWaits()
-  if (autoRefreshLocks.value) startLockWaitsAutoRefresh()
 }
 
 const loadBinlogs = async () => {
@@ -412,11 +454,44 @@ watch(autoRefreshLocks, (enabled) => {
   else stopLockWaitsAutoRefresh()
 })
 
-// Binary logs are server-wide, so only the scoped panels refetch.
-watch(selectedSite, () => {
-  loadProcesses()
-  loadLockWaits()
+watch(
+  picked,
+  (section, previous) => {
+    openedSections.add(section)
+
+    if (section !== String(route.params.tab || 'size')) {
+      router.replace({
+        params: { tab: section === 'size' ? '' : section },
+        query: route.query,
+      })
+    }
+
+    if (previous === 'locks') stopLockWaitsAutoRefresh()
+    if (section === 'locks' && autoRefreshLocks.value) startLockWaitsAutoRefresh()
+  },
+  { immediate: true },
+)
+
+watch(
+  () => String(route.params.tab || 'size'),
+  (section) => (picked.value = section),
+)
+
+watch(
+  () => String(route.query.site ?? ''),
+  (site) => (selectedSite.value = site),
+)
+
+// Binary logs are server-wide, so only the scoped panels refetch, and only once opened.
+watch(selectedSite, (site) => {
+  if (site !== String(route.query.site ?? '')) {
+    router.push({ query: { ...route.query, site: site || undefined } })
+  }
+
   loadSize()
+
+  if (openedSections.has('processes')) loadProcesses()
+  if (openedSections.has('locks')) loadLockWaits()
 })
 
 onUnmounted(stopLockWaitsAutoRefresh)
@@ -434,7 +509,7 @@ const load = async () => {
     diagnostics.value = result
     configuredEngine.value = result.engine
     if (!result.supported) return
-    // The rest of the panels start collapsed and load themselves on first expand.
+    // The rest of the sections load themselves when first picked.
     await Promise.all([loadSites(), loadSize()])
   } catch (caught) {
     error.value = errorMessage(caught, 'Could not load database diagnostics.')
@@ -458,6 +533,7 @@ onMounted(load)
 <template>
   <Teleport defer to="#header-actions">
     <Select
+      side="bottom"
       v-if="siteOptions.length > 1"
       v-model="selectedSite"
       :options="siteOptions"
@@ -465,73 +541,68 @@ onMounted(load)
     />
   </Teleport>
 
-  <div class="p-3 md:p-4 flex flex-col gap-4">
-    <LoadingText v-if="loading && !diagnostics" class="justify-center py-16" />
+  <LoadingText v-if="loading && !diagnostics" class="justify-center py-16" />
 
-    <div
-      v-else-if="diagnostics && !diagnostics.supported"
-      class="flex flex-col items-center gap-1 bg-surface-white py-14 border rounded-6 border-outline-gray-2 text-center"
-    >
-      <span class="size-6 text-ink-gray-3 lucide-database" />
-      <p class="font-medium text-ink-gray-7 text-sm">No database server</p>
-      <p class="max-w-sm text-ink-gray-5 text-p-xs">{{ diagnostics.reason }}</p>
-    </div>
+  <div
+    v-else-if="diagnostics && !diagnostics.supported"
+    class="flex flex-col items-center gap-1 bg-surface-white m-3 md:m-4 py-14 border rounded-6 border-outline-gray-2 text-center"
+  >
+    <span class="size-6 text-ink-gray-3 lucide-database" />
+    <p class="text-ink-gray-7 text-base-medium">No database server</p>
+    <p class="max-w-sm text-ink-gray-5 text-p-xs">{{ diagnostics.reason }}</p>
+  </div>
 
-    <ErrorMessage v-else-if="error" :message="error" />
+  <ErrorMessage v-else-if="error" :message="error" class="m-3 md:m-4" />
 
-    <template v-else-if="diagnostics">
+  <template v-else-if="diagnostics">
+    <Tabs v-model="picked" class="overflow-x-auto [scrollbar-width:none]">
+      <TabList variant="underline" size="md" class="px-3 md:px-4 w-max min-w-full">
+        <TabTrigger
+          v-for="section in sections"
+          :key="section.value"
+          :value="section.value"
+          :label="section.label"
+          :icon-left="section.iconLeft"
+          class="py-1.5"
+        />
+
+        <div id="analyzer-actions" class="flex items-center gap-3 ml-auto shrink-0" />
+      </TabList>
+    </Tabs>
+
+    <SizeOverview
+      v-if="diagnostics.supported"
+      v-show="picked === 'size'"
+      :size="size"
+      :loading="sizeLoading"
+      :error="sizeError"
+      :diagnostics="diagnostics"
+      :site-by-database="siteByDatabase"
+      :site="selectedSite"
+      @refresh="loadSize"
+    />
+
+    <main v-show="picked !== 'size'" class="md:h-[calc(100dvh-93px)] p-3 md:p-4">
       <DatabasePanel
-        title="Database Size Breakup"
-        subtitle="Analyze how storage is used"
-        hide-chevron
-        :badge="selectedSite ? scopeBadge : 'Server-wide'"
-        :loading="sizeLoading"
-        @refresh="loadSize"
-      >
-        <template v-if="selectedSite" #actions>
-          <Button @click="showTableSizes = true">View Details</Button>
-        </template>
-
-        <ErrorMessage v-if="sizeError" :message="sizeError" class="m-4" />
-
-        <div v-else-if="sizeLoading" class="px-4 pb-4">
-          <Skeleton class="rounded-full w-full h-5" />
-          <div v-for="row in 3" :key="row" class="flex justify-between gap-4 py-2">
-            <Skeleton class="rounded-4 w-32 h-4" />
-            <Skeleton class="rounded-4 w-16 h-4" />
-          </div>
-        </div>
-
-        <p
-          v-else-if="!size"
-          class="py-10 border-t border-outline-gray-2 text-ink-gray-5 text-sm text-center"
-        >
-          No results to display
-        </p>
-
-        <SizeBreakup v-else :size="size" />
-      </DatabasePanel>
-
-      <DatabasePanel
-        title="Database Processes"
-        subtitle="Analyze the processes of the database"
+        :active="picked === 'processes'"
         :badge="scopeBadge"
         :loading="processesLoading"
         @open="loadProcesses"
         @refresh="loadProcesses"
       >
-        <ErrorMessage v-if="processesError" :message="processesError" class="m-4" />
+        <ErrorMessage v-if="processesError" :message="processesError" />
+
         <Table
           v-else-if="processRows.length"
-          class="px-4 pb-4"
           :columns="processColumns"
           :rows="processRows"
+          height="flex-1"
         >
           <template #actions="{ row }">
             <Button
               variant="ghost"
-              theme="red"
               iconLeft="lucide-x"
+              class="!text-ink-gray-5 hover:!text-ink-red-6"
               @click="confirmKill(row.process)"
             >
               Kill
@@ -539,40 +610,75 @@ onMounted(load)
           </template>
         </Table>
 
-        <p v-else class="py-10 border-t border-outline-gray-2 text-ink-gray-5 text-sm text-center">
-          No results to display
-        </p>
+        <EmptyState
+          v-else
+          icon="lucide-activity"
+          title="No processes"
+          :description="selectedSite ? 'Nothing is connected to this database' : 'Nothing is connected to the server'"
+          :bordered="false"
+          class="flex-1 justify-center pb-16"
+        />
       </DatabasePanel>
 
       <DatabasePanel
-        title="Database Locks"
-        subtitle="Analyze the lock waits of the database"
+        :active="picked === 'locks'"
         :badge="[scopeBadge, lockColumnsBadge]"
         :loading="lockWaitsLoading"
-        @open="openLockWaits"
+        @open="loadLockWaits"
         @refresh="loadLockWaits"
       >
         <template #actions>
           <label class="flex items-center gap-2 cursor-pointer">
             <Switch v-model="autoRefreshLocks" />
-            <span class="text-ink-gray-7 text-sm">Auto Refresh</span>
+            <span class="text-ink-gray-7 text-base">Auto Refresh</span>
           </label>
         </template>
 
-        <ErrorMessage v-if="lockWaitsError" :message="lockWaitsError" class="m-4" />
-        <Table
-          v-else-if="lockRows.length"
-          class="px-4 pb-4"
-          :columns="lockColumns"
-          :rows="lockRows"
-        />
+        <ErrorMessage v-if="lockWaitsError" :message="lockWaitsError" />
 
-        <p v-else class="py-10 border-t border-outline-gray-2 text-ink-gray-5 text-sm text-center">
-          No results to display
-        </p>
+        <Table v-else-if="lockRows.length" :columns="lockColumns" :rows="lockRows" height="flex-1">
+          <template #blocker="{ row }">
+            <div v-if="row.blocker" class="flex items-center gap-2 min-w-0">
+              <span class="truncate" :title="row.blocker.query || ''">
+                {{ row.blocker.id }}
+                · {{ row.blockerQuery }}
+              </span>
+
+              <Button
+                variant="ghost"
+                iconLeft="lucide-x"
+                class="!text-ink-gray-5 hover:!text-ink-red-6 shrink-0"
+                @click="confirmKill(row.blocker)"
+              >
+                Kill
+              </Button>
+            </div>
+
+            <span v-else>—</span>
+          </template>
+        </Table>
+
+        <EmptyState
+          v-else
+          icon="lucide-lock"
+          title="No lock waits"
+          description="No query is waiting on a lock"
+          :bordered="false"
+          class="flex-1 justify-center pb-16"
+        />
       </DatabasePanel>
 
+      <DeadlocksPanel
+        v-if="configuredEngine === 'mariadb'"
+        :active="picked === 'deadlocks'"
+        :site="selectedSite"
+        :badge="scopeBadge"
+        :show-site="!selectedSite"
+        :site-by-database="siteByDatabase"
+      />
+
       <QueryAnalysisPanel
+        :active="picked === 'queries'"
         :site="selectedSite"
         :badge="scopeBadge"
         :enabled="Boolean(diagnostics?.performance_schema_enabled)"
@@ -581,6 +687,7 @@ onMounted(load)
       />
 
       <IndexAnalysisPanel
+        :active="picked === 'indexes'"
         :site="selectedSite"
         :badge="scopeBadge"
         :enabled="Boolean(diagnostics?.performance_schema_enabled)"
@@ -590,24 +697,25 @@ onMounted(load)
 
       <DatabasePanel
         v-if="hasBinlogs"
-        title="Database Binary Logs"
-        subtitle="Manage the binary logs of the database"
+        :active="picked === 'binlogs'"
         :badge="selectedSite ? 'Server-wide' : ''"
         :loading="binlogsLoading"
         @open="loadBinlogs"
         @refresh="loadBinlogs"
       >
-        <ErrorMessage v-if="binlogsError" :message="binlogsError" class="m-4" />
+        <ErrorMessage v-if="binlogsError" :message="binlogsError" />
 
-        <p
+        <EmptyState
           v-else-if="!binlogRows.length"
-          class="py-10 border-t border-outline-gray-2 text-ink-gray-5 text-sm text-center"
-        >
-          No results to display
-        </p>
+          icon="lucide-scroll-text"
+          :title="binlogEnabled ? 'No binary logs' : 'Binary logging is off'"
+          :description="binlogEnabled ? 'The server has no binary log files' : 'The server does not write binary logs (log_bin is off)'"
+          :bordered="false"
+          class="flex-1 justify-center pb-16"
+        />
 
-        <div v-else class="p-4">
-          <Table :columns="binlogColumns" :rows="binlogRows">
+        <template v-else>
+          <Table :columns="binlogColumns" :rows="binlogRows" height="flex-1">
             <template #selected="{ row }">
               <Checkbox
                 :modelValue="row.index <= selectedIndex"
@@ -620,19 +728,18 @@ onMounted(load)
               <Tooltip v-if="!row.isActive" text="Delete this file and every older one">
                 <Button
                   variant="ghost"
-                  theme="red"
                   icon="lucide-trash-2"
                   label="Delete binary logs"
+                  class="!text-ink-gray-5 hover:!text-ink-red-6"
                   @click="confirmPurge(row.index)"
                 />
               </Tooltip>
             </template>
           </Table>
 
-          <div v-if="binlogs.length" class="flex flex-wrap justify-between items-center gap-2 mt-3">
+          <div class="flex flex-wrap justify-between items-center gap-2">
             <p class="text-ink-gray-5 text-p-xs">
-              The newest log is in use and cannot be deleted. Selecting a file also selects every
-              older one, because the server can only purge them together.
+              The newest log is in use. Selecting a file also selects every older one.
             </p>
 
             <Button
@@ -646,20 +753,18 @@ onMounted(load)
               Delete {{ selectedIndex + 1 }} file{{ selectedIndex === 0 ? '' : 's' }}
             </Button>
           </div>
-        </div>
+        </template>
       </DatabasePanel>
-    </template>
-  </div>
-
-  <TableSizesDialog v-model:open="showTableSizes" :site="selectedSite" />
+    </main>
+  </template>
 
   <Dialog v-model="showKillDialog" title="Kill database process" size="sm">
-    <p class="text-ink-gray-7 text-sm leading-relaxed">
+    <p class="text-ink-gray-7 text-p-base">
       Close connection <strong>{{ killTarget?.id }}</strong> and roll back whatever it is running?
       Any bench sharing this server may own it.
     </p>
 
-    <dl class="flex flex-col gap-2 mt-4 text-sm">
+    <dl class="flex flex-col gap-2 mt-4 text-base">
       <div
         v-for="item in killDetails"
         :key="item.label"
@@ -688,13 +793,11 @@ onMounted(load)
   </Dialog>
 
   <Dialog v-model="showPurgeDialog" title="Delete binary logs" size="sm">
-    <p class="text-ink-gray-7 text-sm">
+    <p class="text-ink-gray-7 text-p-base">
       Permanently delete
-      <strong
-        >{{ pendingFiles.length }}
-        file{{ pendingFiles.length === 1 ? '' : 's' }}</strong
-      >, freeing {{ pendingSize }}? Binary logs are shared by every bench on this server and are
-      used for point-in-time recovery and replication.
+      <strong>{{ pendingFiles.length }} file{{ pendingFiles.length === 1 ? '' : 's' }}</strong>,
+      freeing {{ pendingSize }}? Binary logs are shared by every bench on this server and are used
+      for point-in-time recovery and replication.
     </p>
 
     <dl class="space-y-1.5 bg-surface-gray-1 mt-3 p-3 rounded-6 text-xs">
@@ -709,6 +812,7 @@ onMounted(load)
     </dl>
 
     <ErrorMessage v-if="purgeError" :message="purgeError" class="mt-3" />
+
     <template #actions>
       <div class="flex justify-end gap-2">
         <Button variant="ghost" @click="showPurgeDialog = false">Cancel</Button>

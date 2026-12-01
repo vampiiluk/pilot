@@ -7,6 +7,7 @@ from pilot.core.database.mariadb_variables import (
     MARIADB_VARIABLE_SPECS,
     MariaDBValue,
     MariaDBVariableSpec,
+    MariaDBVariableValidator,
     VariableEditAction,
     VariableType,
     mariadb_variable_spec,
@@ -14,19 +15,11 @@ from pilot.core.database.mariadb_variables import (
 from pilot.core.database.quick_actions import DatabaseQuickActions
 from pilot.exceptions import DatabaseError
 from pilot.managers.database.mariadb import MariaDBManager
-from pilot.managers.platform import is_linux
+from pilot.managers.database.memory import MEMORY_LIMIT_NAMES, MEMORY_LIMIT_READ_ONLY_REASON
+from pilot.managers.platform import HostPlatform
 
 if TYPE_CHECKING:
     from pilot.config import BenchConfig
-
-
-_MARIADB_ONLY = "Database configurations are available only when the bench uses MariaDB."
-_UNREACHABLE = "MariaDB is not reachable with Pilot's admin credentials."
-_EXTERNAL_READ_ONLY = (
-    "External MariaDB configurations are read-only. Pilot changes only the MariaDB instance it "
-    "provisioned on this server."
-)
-_MEBIBYTE = 1024 * 1024
 
 
 class DatabaseConfigurationEditor(TypedDict):
@@ -58,6 +51,14 @@ class GuardedEditor(TypedDict):
 class DatabaseConfigurations:
     """Read the MariaDB catalog and authorize its small editable subset."""
 
+    mariadb_only = "Database configurations are available only when the bench uses MariaDB."
+    mebibyte = 1024 * 1024
+
+    external_read_only = (
+        "External MariaDB configurations are read-only. Pilot changes only the MariaDB instance it "
+        "provisioned on this server."
+    )
+
     def __init__(
         self,
         config: BenchConfig,
@@ -73,6 +74,7 @@ class DatabaseConfigurations:
         self.quick_actions = quick_actions
 
     def snapshot(self) -> dict:
+        """The MariaDB variables with their values and edit rules."""
         read_reason = self._read_reason()
         managed = self.config.db_type == "mariadb" and not self.config.mariadb.existing
         if read_reason:
@@ -147,9 +149,12 @@ class DatabaseConfigurations:
         }
 
     def prepare_change(self, name: str, value: object) -> DatabaseConfigurationChange:
+        """Validate a variable change and describe it, without applying it."""
+        if name in MEMORY_LIMIT_NAMES:
+            raise DatabaseError(MEMORY_LIMIT_READ_ONLY_REASON)
         spec = mariadb_variable_spec(name)
         if not spec.editable:
-            spec.validate_input(value)
+            MariaDBVariableValidator(spec).validate_input(value)
         edit_reason = self._edit_reason(require_reachable=True)
         if edit_reason:
             raise DatabaseError(edit_reason)
@@ -157,13 +162,13 @@ class DatabaseConfigurations:
         if spec.edit_action != "configuration":
             return self._prepare_guarded_change(spec, value)
 
-        requested = spec.validate_input(value)
+        requested = MariaDBVariableValidator(spec).validate_input(value)
 
         raw_value = self._manager().global_variable_values((name,)).get(name)
         if raw_value is None:
             raise DatabaseError(f"MariaDB variable '{name}' is not exposed by the installed MariaDB version.")
         try:
-            current = spec.parse_server_value(raw_value)
+            current = MariaDBVariableValidator(spec).parse_server_value(raw_value)
         except ValueError as exc:
             raise DatabaseError(str(exc)) from exc
         return {
@@ -175,8 +180,11 @@ class DatabaseConfigurations:
         }
 
     def set(self, name: str, value: object) -> bool:
+        """Apply a variable change; return whether a restart is needed."""
+        if name in MEMORY_LIMIT_NAMES:
+            raise DatabaseError(MEMORY_LIMIT_READ_ONLY_REASON)
         spec = mariadb_variable_spec(name)
-        requested: MariaDBValue = spec.validate_input(value)
+        requested: MariaDBValue = MariaDBVariableValidator(spec).validate_input(value)
         edit_reason = self._edit_reason(require_reachable=True)
         if edit_reason:
             raise DatabaseError(edit_reason)
@@ -188,6 +196,7 @@ class DatabaseConfigurations:
         value: MariaDBValue | None,
         guarded_editors: Mapping[VariableEditAction, GuardedEditor],
     ) -> DatabaseConfigurationEditor | None:
+        """The edit contract for a variable, or None when it is read-only."""
         action = spec.edit_action
         if action is None:
             return None
@@ -207,12 +216,13 @@ class DatabaseConfigurations:
         return guarded_editor["edit"] if guarded_editor is not None else None
 
     def _parse_values(self, raw_values: Mapping[str, object]) -> dict[str, MariaDBValue]:
+        """The server values of the known variables."""
         values: dict[str, MariaDBValue] = {}
         for spec in MARIADB_VARIABLE_SPECS:
             if spec.name not in raw_values:
                 continue
             try:
-                values[spec.name] = spec.parse_server_value(raw_values[spec.name])
+                values[spec.name] = MariaDBVariableValidator(spec).parse_server_value(raw_values[spec.name])
             except ValueError as exc:
                 raise DatabaseError(str(exc)) from exc
         return values
@@ -221,6 +231,7 @@ class DatabaseConfigurations:
         self,
         values: Mapping[str, MariaDBValue],
     ) -> dict[VariableEditAction, GuardedEditor]:
+        """The edit contracts of the variables that use quick actions."""
         editors: dict[VariableEditAction, GuardedEditor] = {}
         if "performance_schema" in values:
             editors["performance_schema"] = {
@@ -273,14 +284,14 @@ class DatabaseConfigurations:
                 editors["innodb_buffer_pool_size"] = {
                     "edit": self._editor_contract(
                         action="innodb_buffer_pool_size",
-                        value=buffer_pool_size // _MEBIBYTE,
+                        value=buffer_pool_size // self.mebibyte,
                         value_type="integer",
                         unit="MB",
                         minimum=limits.innodb_buffer_pool_min_mb,
                         maximum=limits.innodb_buffer_pool_max_mb,
                         step=1,
                         recommended=limits.innodb_buffer_pool_recommended_mb,
-                        dynamic_max=dynamic_max // _MEBIBYTE,
+                        dynamic_max=dynamic_max // self.mebibyte,
                         requires_restart=False,
                     ),
                     "reason": "",
@@ -301,6 +312,7 @@ class DatabaseConfigurations:
         dynamic_max: int | None = None,
         requires_restart: bool,
     ) -> DatabaseConfigurationEditor:
+        """One edit contract."""
         return {
             "action": action,
             "value": value,
@@ -319,6 +331,7 @@ class DatabaseConfigurations:
         spec: MariaDBVariableSpec,
         value: object,
     ) -> DatabaseConfigurationChange:
+        """Validate a change that goes through a quick action."""
         actions = self._quick_actions()
         if spec.edit_action == "performance_schema":
             if type(value) is not bool:
@@ -346,8 +359,9 @@ class DatabaseConfigurations:
         }
 
     def _read_reason(self) -> str:
+        """Why the variables cannot be read, or an empty string."""
         if self.config.db_type != "mariadb":
-            return _MARIADB_ONLY
+            return self.mariadb_only
         manager = self._manager()
         if not self.config.mariadb.existing:
             if not manager.is_installed():
@@ -355,28 +369,29 @@ class DatabaseConfigurations:
             if not manager.is_provisioned():
                 return "Pilot's MariaDB server has not been provisioned."
         if not manager.is_healthy():
-            return _UNREACHABLE
+            return "MariaDB is not reachable with Pilot's admin credentials."
         return ""
 
     def _edit_reason(self, *, require_reachable: bool = False) -> str:
+        """Why the variables cannot be edited, or an empty string."""
         if self.config.db_type != "mariadb":
-            return _MARIADB_ONLY
+            return self.mariadb_only
         if self.config.mariadb.existing:
-            return _EXTERNAL_READ_ONLY
-        if not self.config.admin.allow_bench_management:
-            return "Bench management is disabled on this server."
-        if not is_linux():
+            return self.external_read_only
+        if not HostPlatform().is_linux:
             return "MariaDB configuration changes are available only on Linux."
         if require_reachable:
             return self._read_reason()
         return ""
 
     def _manager(self) -> MariaDBManager:
+        """The MariaDB manager; raise when there is none."""
         if self.manager is None:
-            raise DatabaseError(_MARIADB_ONLY)
+            raise DatabaseError(self.mariadb_only)
         return self.manager
 
     def _quick_actions(self) -> DatabaseQuickActions:
+        """The quick actions, created on first use."""
         if self.quick_actions is None:
             self.quick_actions = DatabaseQuickActions(self.config, self._manager())
         return self.quick_actions

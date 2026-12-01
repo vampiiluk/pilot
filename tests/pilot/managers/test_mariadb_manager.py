@@ -12,8 +12,9 @@ from pilot.core.mariadb_memory import (
     calculate_mariadb_variable_limits,
     live_sizing_values,
 )
-from pilot.exceptions import DatabaseError
+from pilot.exceptions import CommandError, DatabaseError
 from pilot.managers.database.mariadb import MariaDBManager
+from pilot.managers.platform import HostPlatform
 
 MODULE = "pilot.managers.database.mariadb"
 BASE_MODULE = "pilot.managers.database.base"
@@ -38,9 +39,9 @@ def test_external_server_does_not_infer_pilot_managed_socket(tmp_path) -> None:
     socket.touch()
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
     ):
-        assert manager._detect_socket() == ""
+        assert manager.client_socket == ""
 
 
 def test_default_port_avoids_standard_mysql_port() -> None:
@@ -51,9 +52,10 @@ def test_press_unified_memory_sizing_is_adapted_for_pilot() -> None:
     sizing = calculate_mariadb_memory(8192)
 
     assert sizing.mariadb_memory_mb == 3172
-    assert sizing.innodb_buffer_pool_mb == 1692
+    assert sizing.innodb_buffer_pool_mb == 1660
     assert sizing.max_connections == 50
     assert sizing.key_buffer_mb == 32
+    assert sizing.aria_pagecache_mb == 32
     assert sizing.innodb_log_file_mb == 512
     assert sizing.memory_high_mb == 2855
     assert sizing.memory_max_mb == 3172
@@ -68,6 +70,23 @@ def test_small_vm_limits_leave_memory_for_other_pilot_processes() -> None:
     assert sizing.memory_high_mb == 384
     assert sizing.memory_max_mb == 512
     assert sizing.memory_max_mb < sizing.total_memory_mb
+
+
+@pytest.mark.parametrize(
+    ("total_memory_mb", "buffer_pool_mb"), [(512, 64), (799, 64), (800, 128), (1024, 128)]
+)
+def test_a_host_under_800_mb_gets_the_small_buffer_pool(total_memory_mb: int, buffer_pool_mb: int) -> None:
+    assert calculate_mariadb_memory(total_memory_mb).innodb_buffer_pool_mb == buffer_pool_mb
+
+
+def test_a_512_mb_host_gets_a_smaller_mariadb() -> None:
+    sizing = calculate_mariadb_memory(512)
+
+    assert sizing.innodb_buffer_pool_mb == 64
+    assert sizing.key_buffer_mb == 8
+    assert sizing.max_connections == 20
+    assert sizing.memory_max_mb == 256
+    assert sizing.memory_high_mb == 192
 
 
 def test_small_vm_variable_limits_use_mariadb_ceiling_not_full_host() -> None:
@@ -86,13 +105,13 @@ def test_larger_vm_variable_limits_preserve_press_memory_guards() -> None:
 
     assert limits.innodb_buffer_pool_min_mb == 640
     assert limits.innodb_buffer_pool_max_mb == 2216
-    assert limits.innodb_buffer_pool_recommended_mb == 1692
+    assert limits.innodb_buffer_pool_recommended_mb == 1660
     assert limits.max_connections_min == 10
     assert limits.max_connections_max == 90
     assert limits.max_connections_recommended == 50
 
 
-@pytest.mark.parametrize("total_memory_mb", [1024, 2048, 3072, 4096, 8192, 16384, 32768])
+@pytest.mark.parametrize("total_memory_mb", [512, 768, 1024, 2048, 3072, 4096, 8192, 16384, 32768])
 def test_startup_values_are_inside_configurable_ranges(total_memory_mb: int) -> None:
     sizing = calculate_mariadb_memory(total_memory_mb)
     limits = calculate_mariadb_variable_limits(total_memory_mb)
@@ -142,7 +161,7 @@ def test_install_raises_when_missing_on_linux() -> None:
     m = _manager()
     with (
         patch.object(m, "is_installed", return_value=False),
-        patch(f"{BASE_MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         pytest.raises(DatabaseError, match=r"install\.sh"),
     ):
         m.install()
@@ -151,7 +170,7 @@ def test_install_raises_when_missing_on_linux() -> None:
 def test_start_targets_systemctl_user_on_linux() -> None:
     m = _manager()
     with (
-        patch(f"{BASE_MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch(f"{BASE_MODULE}.run_command") as rc,
     ):
         m.start()
@@ -161,31 +180,37 @@ def test_start_targets_systemctl_user_on_linux() -> None:
 def test_provision_initialises_and_installs_unit_when_fresh(tmp_path) -> None:
     m = _manager()
     with (
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(m, "install"),
         patch.object(type(m), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
         patch.object(m, "is_provisioned", return_value=False),
         patch.object(m, "is_running", return_value=False),
         patch.object(m, "_total_memory_mb", return_value=8192),
         patch.object(m, "_install_unit") as install_unit,
+        patch.object(m, "install_sizing_unit") as install_sizing_unit,
         patch.object(m, "_reset_failed_state") as reset_failed_state,
         patch.object(m, "_wait_until_reachable"),
         patch.object(m, "secure_installation") as secure,
         patch(f"{MODULE}.run_command") as rc,
+        patch(f"{BASE_MODULE}.run_command") as base_rc,
     ):
         m.provision()
-        assert m.my_cnf_path.read_text().startswith("# Managed by Pilot.\n[mysqld]\n")
+        assert m.my_cnf_path.read_text().startswith(
+            "# Managed by Pilot.\n# pilot-sized-for-memory-mb = 8192\n[mysqld]\n"
+        )
     install_unit.assert_called_once()
+    install_sizing_unit.assert_called_once()
     reset_failed_state.assert_called_once()
     secure.assert_called_once()
     argv_calls = [c.args[0] for c in rc.call_args_list]
     assert any("mariadb-install-db" in argv for argv in argv_calls)
+    assert base_rc.call_args.args[0] == ["systemctl", "--user", "enable", "--now", "pilot-mariadb.service"]
 
 
 def test_macos_provision_does_not_write_linux_configuration() -> None:
     manager = _manager()
     with (
-        patch(f"{MODULE}.is_macos", return_value=True),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True),
         patch.object(manager, "install"),
         patch.object(manager, "_provision_macos") as provision_macos,
         patch.object(manager, "_write_config") as write_config,
@@ -228,6 +253,11 @@ def test_write_config_contains_all_server_settings(tmp_path) -> None:
     assert f"innodb-log-file-size = {sizing.innodb_log_file_mb}M" in content
     assert f"key-buffer-size = {sizing.key_buffer_mb}M" in content
     assert f"max-connections = {sizing.max_connections}" in content
+    assert f"log-error = {manager.error_log_path}" in content
+    assert "slow-query-log = ON" in content
+    assert f"slow-query-log-file = {manager.slow_log_path}" in content
+    assert "long-query-time = 1" in content
+    assert "log-output = FILE" in content
 
     for unsupported_or_unmanaged_option in (
         "innodb-file-format",
@@ -236,7 +266,6 @@ def test_write_config_contains_all_server_settings(tmp_path) -> None:
         "innodb-large-prefix",
         "log-bin",
         "query-cache",
-        "slow-query-log",
     ):
         assert unsupported_or_unmanaged_option not in content
 
@@ -283,7 +312,7 @@ def test_performance_schema_change_preserves_other_managed_options(tmp_path) -> 
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
@@ -309,7 +338,7 @@ def test_performance_schema_noop_does_not_restart_or_write(tmp_path) -> None:
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
@@ -331,7 +360,7 @@ def test_performance_schema_uses_task_restart_executor(tmp_path) -> None:
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
@@ -356,7 +385,7 @@ def test_failed_performance_schema_change_restores_exact_previous_config(tmp_pat
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
@@ -379,7 +408,7 @@ def test_performance_schema_reports_when_automatic_rollback_also_fails(tmp_path)
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
@@ -424,11 +453,12 @@ def test_innodb_buffer_pool_change_applies_live_and_persists_limits(tmp_path) ->
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
         patch.object(manager, "_total_memory_mb", return_value=2048),
+        patch.object(manager, "_unit_memory_mb", return_value=1024),
         patch.object(manager, "_read_global_integer", side_effect=lambda variable: state[variable]),
         patch.object(manager, "_set_global_integer", side_effect=set_global) as update,
         patch.object(manager, "_restart_and_wait_healthy") as restart,
@@ -460,11 +490,12 @@ def test_innodb_buffer_pool_increase_restarts_when_live_ceiling_is_too_low(tmp_p
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
         patch.object(manager, "_total_memory_mb", return_value=2048),
+        patch.object(manager, "_unit_memory_mb", return_value=1024),
         patch.object(manager, "_read_global_integer", side_effect=lambda variable: state[variable]),
         patch.object(manager, "_set_global_integer") as update,
         patch.object(manager, "_restart_and_wait_healthy", side_effect=restart) as restart_server,
@@ -491,11 +522,12 @@ def test_max_connections_change_applies_live_and_preserves_other_options(tmp_pat
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
         patch.object(manager, "_total_memory_mb", return_value=2048),
+        patch.object(manager, "_unit_memory_mb", return_value=1024),
         patch.object(manager, "_read_global_integer", side_effect=lambda variable: state[variable]),
         patch.object(manager, "_set_global_integer", side_effect=set_global) as update,
     ):
@@ -517,11 +549,12 @@ def test_failed_dynamic_variable_change_restores_exact_config_and_runtime(tmp_pa
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
         patch.object(manager, "_total_memory_mb", return_value=2048),
+        patch.object(manager, "_unit_memory_mb", return_value=1024),
         patch.object(manager, "_read_global_integer", return_value=50),
         patch.object(manager, "_set_global_integer") as update,
         pytest.raises(DatabaseError, match="previous configuration was restored"),
@@ -611,7 +644,7 @@ def test_safe_configuration_change_applies_live_and_persists(tmp_path) -> None:
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
@@ -643,7 +676,7 @@ def test_safe_boolean_configuration_is_written_as_on_or_off(tmp_path) -> None:
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
@@ -670,7 +703,7 @@ def test_failed_catalog_change_restores_exact_config_and_runtime(tmp_path) -> No
 
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
         patch.object(manager, "is_healthy", return_value=True),
@@ -771,7 +804,7 @@ def test_linux_unit_starts_with_option_file_and_memory_limits(tmp_path) -> None:
     with (
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
         patch.object(type(manager), "user_unit_dir", new_callable=PropertyMock, return_value=unit_dir),
-        patch(f"{MODULE}.which", return_value="/usr/sbin/mariadbd"),
+        patch("pilot.managers.platform.HostPlatform.get_executable_path", return_value="/usr/sbin/mariadbd"),
         patch(f"{MODULE}.run_command"),
     ):
         manager._install_unit(sizing)
@@ -781,13 +814,14 @@ def test_linux_unit_starts_with_option_file_and_memory_limits(tmp_path) -> None:
     assert "LimitNOFILE=65535" in content
     assert f"MemoryHigh={sizing.memory_high_mb}M" in content
     assert f"MemoryMax={sizing.memory_max_mb}M" in content
-    assert "MemorySwapMax=100M" in content
+    assert "MemorySwapMax=0\n" in content
+    assert "Type=notify\nTimeoutStartSec=15min\n" in content and "Type=simple" not in content
 
 
 def _tune(manager, tmp_path, current_max_mb):
     order = Mock()
     with (
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
@@ -797,7 +831,7 @@ def _tune(manager, tmp_path, current_max_mb):
         patch.object(manager, "_unit_memory_mb", return_value=current_max_mb),
         patch.object(manager, "_apply_live_sizing", order.live_sizing),
         patch.object(manager, "_set_runtime_memory_limits", order.set_limits),
-        patch.object(manager, "_lower_runtime_memory_limits", order.lower_limits),
+        patch.object(manager, "_has_released_memory", order.released_memory),
         patch.object(manager, "_restart_and_wait_healthy") as restart,
     ):
         sizing = manager.tune_to_host()
@@ -824,7 +858,7 @@ def test_tune_to_host_raises_the_limits_before_the_server_grows(tmp_path) -> Non
 def test_tune_to_host_lowers_the_limits_after_the_server_shrinks(tmp_path) -> None:
     _sizing, _config, calls = _tune(_manager(), tmp_path, current_max_mb=1_000_000)
 
-    assert calls == ["live_sizing", "lower_limits"]
+    assert calls == ["live_sizing", "released_memory", "set_limits"]
 
 
 MIB = 1024 * 1024
@@ -881,13 +915,8 @@ def test_runtime_memory_limits_wait_until_the_memory_is_released() -> None:
     with (
         patch.object(manager, "_unit_memory_mb", side_effect=usage),
         patch(f"{MODULE}.time.sleep"),
-        patch(f"{MODULE}.run_command") as run,
     ):
-        manager._lower_runtime_memory_limits(sizing)
-
-    command = run.call_args.args[0]
-    assert "set-property" in command and "--runtime" in command
-    assert f"MemoryMax={sizing.memory_max_mb}M" in command
+        assert manager._has_released_memory(sizing)
 
 
 def test_runtime_memory_limits_wait_for_the_next_start_while_memory_stays_high() -> None:
@@ -897,11 +926,8 @@ def test_runtime_memory_limits_wait_for_the_next_start_while_memory_stays_high()
         patch.object(manager, "_unit_memory_mb", return_value=sizing.memory_high_mb + 100),
         patch(f"{MODULE}.time.monotonic", side_effect=[0, 0, 61]),
         patch(f"{MODULE}.time.sleep"),
-        patch(f"{MODULE}.run_command") as run,
     ):
-        manager._lower_runtime_memory_limits(sizing)
-
-    run.assert_not_called()
+        assert not manager._has_released_memory(sizing)
 
 
 def test_runtime_memory_limits_wait_for_the_next_start_when_memory_is_unknown() -> None:
@@ -911,17 +937,14 @@ def test_runtime_memory_limits_wait_for_the_next_start_when_memory_is_unknown() 
         patch.object(manager, "_unit_memory_mb", return_value=None),
         patch(f"{MODULE}.time.monotonic", side_effect=[0, 0, 61]),
         patch(f"{MODULE}.time.sleep"),
-        patch(f"{MODULE}.run_command") as run,
     ):
-        manager._lower_runtime_memory_limits(sizing)
-
-    run.assert_not_called()
+        assert not manager._has_released_memory(sizing)
 
 
 def test_tune_to_host_keeps_manual_options(tmp_path) -> None:
     manager = _manager()
     with (
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
         patch.object(manager, "is_installed", return_value=True),
         patch.object(manager, "is_provisioned", return_value=True),
@@ -930,7 +953,8 @@ def test_tune_to_host_keeps_manual_options(tmp_path) -> None:
         patch.object(manager, "_wait_until_healthy"),
         patch.object(manager, "_unit_memory_mb", return_value=None),
         patch.object(manager, "_apply_live_sizing"),
-        patch.object(manager, "_lower_runtime_memory_limits"),
+        patch.object(manager, "_has_released_memory"),
+        patch.object(manager, "_set_runtime_memory_limits"),
     ):
         manager.config_dir.mkdir(parents=True)
         manager.managed_cnf_path.write_text("[mysqld]\nmax-connections = 80\n")
@@ -943,7 +967,7 @@ def test_tune_to_host_keeps_manual_options(tmp_path) -> None:
 def test_tune_to_host_refuses_external_server_before_writing(tmp_path) -> None:
     manager = MariaDBManager(MariaDBConfig(existing=True))
     with (
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
         patch.object(manager, "_restart_and_wait_healthy") as restart,
         pytest.raises(DatabaseError, match="external MariaDB"),
@@ -958,18 +982,18 @@ def test_is_provisioned_on_macos_checks_live_server_not_a_marker_file() -> None:
     """macOS provisioning state comes from the live secured server."""
     m = _manager()
     with (
-        patch(f"{MODULE}.is_macos", return_value=True),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True),
         patch.object(m, "is_running", return_value=False),
     ):
         assert m.is_provisioned() is False  # not running yet
     with (
-        patch(f"{MODULE}.is_macos", return_value=True),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True),
         patch.object(m, "is_running", return_value=True),
         patch.object(m, "is_unsecured", return_value=True),
     ):
         assert m.is_provisioned() is False  # up but still passwordless
     with (
-        patch(f"{MODULE}.is_macos", return_value=True),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True),
         patch.object(m, "is_running", return_value=True),
         patch.object(m, "is_unsecured", return_value=False),
     ):
@@ -980,7 +1004,7 @@ def test_is_provisioned_false_when_data_dir_wiped_but_unit_still_exists(tmp_path
     """A stale systemd unit outliving a deleted state dir must not look provisioned."""
     m = _manager()
     with (
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(type(m), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
         patch(f"{BASE_MODULE}.UserOwnedDBManager.is_provisioned", return_value=True),
     ):
@@ -1000,25 +1024,27 @@ def test_wait_until_reachable_raises_after_timeout() -> None:
 def test_provision_resets_failed_state_before_restarting_stopped_unit() -> None:
     m = _manager()
     with (
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(m, "install"),
         patch.object(m, "is_provisioned", return_value=True),
         patch.object(m, "is_running", return_value=False),
         patch.object(m, "_wait_until_reachable"),
         patch.object(m, "secure_installation"),
-        patch(f"{MODULE}.run_command") as rc,
+        patch.object(m, "install_sizing_unit"),
+        patch(f"{BASE_MODULE}.run_command") as rc,
         patch(f"{BASE_MODULE}.subprocess.run") as reset_run,
     ):
         m.provision()
     reset_run.assert_called_once()
     assert reset_run.call_args.args[0] == ["systemctl", "--user", "reset-failed", "pilot-mariadb.service"]
-    assert rc.call_args.args[0] == ["systemctl", "--user", "start", "pilot-mariadb.service"]
+    assert rc.call_args.args[0] == ["systemctl", "--user", "enable", "--now", "pilot-mariadb.service"]
 
 
-def test_provision_reuses_already_provisioned_server() -> None:
+def test_provision_reuses_and_enables_already_provisioned_server() -> None:
+    """A retry after a pass that stopped once the unit was written still enables it at boot."""
     m = _manager()
     with (
-        patch(f"{MODULE}.is_macos", return_value=False),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
         patch.object(m, "install"),
         patch.object(m, "is_provisioned", return_value=True),
         patch.object(m, "is_running", return_value=True),
@@ -1026,12 +1052,14 @@ def test_provision_reuses_already_provisioned_server() -> None:
         patch.object(m, "_install_unit") as install_unit,
         patch.object(m, "_wait_until_reachable"),
         patch.object(m, "secure_installation") as secure,
-        patch(f"{MODULE}.run_command") as rc,
+        patch.object(m, "install_sizing_unit") as install_sizing_unit,
+        patch(f"{BASE_MODULE}.run_command") as rc,
     ):
         m.provision()
     install_unit.assert_not_called()
     write_config.assert_not_called()
-    rc.assert_not_called()
+    install_sizing_unit.assert_called_once()
+    assert rc.call_args.args[0] == ["systemctl", "--user", "enable", "--now", "pilot-mariadb.service"]
     secure.assert_called_once()
 
 
@@ -1091,7 +1119,10 @@ def test_secure_installation_escapes_malicious_admin_user() -> None:
 
 def test_run_sql_as_superuser_no_sudo() -> None:
     m = _manager()
-    with patch(f"{MODULE}.is_macos", return_value=False), patch(f"{MODULE}.subprocess.run") as run:
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
+        patch(f"{MODULE}.subprocess.run") as run,
+    ):
         m._run_sql_as_superuser("SELECT 1;")
     cmd = run.call_args[0][0]
     assert "sudo" not in cmd
@@ -1104,7 +1135,7 @@ def test_is_reachable_on_macos_ignores_local_socket_path() -> None:
     m = _manager()
     with (
         patch.object(m, "is_running", return_value=True),
-        patch(f"{MODULE}.is_macos", return_value=True),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True),
     ):
         assert m.is_reachable() is True
 
@@ -1113,7 +1144,10 @@ def test_run_sql_as_superuser_omits_local_socket_on_macos() -> None:
     """Homebrew's mariadb client owns socket resolution on macOS -
     socket_path() (our own _STATE_DIR) is never created there."""
     m = _manager()
-    with patch(f"{MODULE}.is_macos", return_value=True), patch(f"{MODULE}.subprocess.run") as run:
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True),
+        patch(f"{MODULE}.subprocess.run") as run,
+    ):
         m._run_sql_as_superuser("SELECT 1;")
     cmd = run.call_args[0][0]
     assert cmd == ["mariadb"]
@@ -1206,7 +1240,7 @@ def test_validate_endpoint_invalid(tmp_path) -> None:
 def test_validate_endpoint_on_macos_checks_password_for_already_secured_server(tmp_path) -> None:
     """macOS validation checks credentials on an already-secured server."""
     with (
-        patch(f"{MODULE}.is_macos", return_value=True),
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True),
         patch(f"{MODULE}.MariaDBManager.is_installed", return_value=True),
         patch(f"{MODULE}.MariaDBManager.is_running", return_value=True),
         patch(f"{MODULE}.MariaDBManager.is_unsecured", return_value=False),
@@ -1214,6 +1248,67 @@ def test_validate_endpoint_on_macos_checks_password_for_already_secured_server(t
     ):
         resp = _post_validate(_client(tmp_path), "wrong")
     assert resp.get_json() == {"engine": "mariadb", "state": "invalid"}
+
+
+def test_an_existing_unit_stops_mariadb_swapping_live(tmp_path: Path, monkeypatch) -> None:
+    from pilot.managers.database import mariadb as module
+
+    manager = _manager()
+    unit = tmp_path / "pilot-mariadb.service"
+    unit.write_text("[Service]\nMemoryHigh=384M\nMemoryMax=512M\nMemorySwapMax=100M\n")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(HostPlatform, "is_macos", property(lambda self: False))
+    monkeypatch.setattr(type(manager), "unit_path", property(lambda self: unit))
+    monkeypatch.setattr(module, "run_command", lambda argv, **kwargs: commands.append(argv))
+
+    manager.keep_out_of_swap()
+
+    assert "MemorySwapMax=0\n" in unit.read_text()
+    assert "MemoryMax=512M" in unit.read_text()
+    assert commands[0][-1] == "MemorySwapMax=0"
+    assert commands[1][-1] == "daemon-reload"
+
+
+def test_a_failed_live_swap_limit_leaves_the_unit_for_the_retry(tmp_path: Path, monkeypatch) -> None:
+    from pilot.managers.database import mariadb as module
+
+    manager = _manager()
+    unit = tmp_path / "pilot-mariadb.service"
+    unit.write_text("[Service]\nMemorySwapMax=100M\n")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(HostPlatform, "is_macos", property(lambda self: False))
+    monkeypatch.setattr(type(manager), "unit_path", property(lambda self: unit))
+
+    def failing_run(argv, **kwargs):
+        raise CommandError("systemctl failed")
+
+    monkeypatch.setattr(module, "run_command", failing_run)
+    with pytest.raises(CommandError):
+        manager.keep_out_of_swap()
+    assert "MemorySwapMax=100M" in unit.read_text()
+
+    monkeypatch.setattr(module, "run_command", lambda argv, **kwargs: commands.append(argv))
+    manager.keep_out_of_swap()
+    assert commands[0][-1] == "MemorySwapMax=0"
+    assert "MemorySwapMax=0\n" in unit.read_text()
+
+
+def test_keep_out_of_swap_applies_the_live_limit_when_the_unit_is_already_zero(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pilot.managers.database import mariadb as module
+
+    manager = _manager()
+    unit = tmp_path / "pilot-mariadb.service"
+    unit.write_text("[Service]\nMemorySwapMax=0\n")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(HostPlatform, "is_macos", property(lambda self: False))
+    monkeypatch.setattr(type(manager), "unit_path", property(lambda self: unit))
+    monkeypatch.setattr(module, "run_command", lambda argv, **kwargs: commands.append(argv))
+
+    manager.keep_out_of_swap()
+
+    assert [command[-1] for command in commands] == ["MemorySwapMax=0"]
 
 
 def test_an_existing_unit_gets_its_memory_high_raised_live(tmp_path: Path, monkeypatch) -> None:
@@ -1225,7 +1320,7 @@ def test_an_existing_unit_gets_its_memory_high_raised_live(tmp_path: Path, monke
     unit.write_text("[Service]\nMemoryHigh=1929M\nMemoryMax=2953M\nMemorySwapMax=100M\n")
     limits = {"MemoryHigh": 1929, "MemoryMax": 2953}
     commands: list[list[str]] = []
-    monkeypatch.setattr(module, "is_macos", lambda: False)
+    monkeypatch.setattr(HostPlatform, "is_macos", property(lambda self: False))
     monkeypatch.setattr(type(manager), "unit_path", property(lambda self: unit))
     monkeypatch.setattr(manager, "_unit_memory_mb", lambda name: limits[name])
     monkeypatch.setattr(module, "run_command", lambda argv, **kwargs: commands.append(argv))
@@ -1237,3 +1332,240 @@ def test_an_existing_unit_gets_its_memory_high_raised_live(tmp_path: Path, monke
 
     limits["MemoryHigh"] = 2658
     assert manager.raise_memory_high() is False
+
+
+@pytest.mark.parametrize(
+    ("sized_for_mb", "host_memory_mb", "sizes"),
+    [(4096, 4096, False), (4096, 4150, False), (4096, 4196, True), (8192, 2048, True), (None, 4096, True)],
+)
+def test_size_for_host_sizes_again_when_the_memory_moved_by_100_mb(
+    tmp_path, sized_for_mb: int | None, host_memory_mb: int, sizes: bool
+) -> None:
+    manager = _manager()
+    unit_path = tmp_path / "pilot-mariadb.service"
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
+        patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
+        patch.object(type(manager), "unit_path", new_callable=PropertyMock, return_value=unit_path),
+        patch.object(manager, "_total_memory_mb", return_value=host_memory_mb),
+        patch.object(manager, "_unit_memory_mb", return_value=None),
+        patch.object(manager, "_set_runtime_memory_limits") as set_limits,
+    ):
+        manager.config_dir.mkdir(parents=True)
+        marker = f"# pilot-sized-for-memory-mb = {sized_for_mb}\n" if sized_for_mb else ""
+        manager.my_cnf_path.write_text(f"# Managed by Pilot.\n{marker}[mysqld]\n")
+        if sized_for_mb:
+            unit_path.write_text(manager._render_unit(calculate_mariadb_memory(sized_for_mb)))
+        sizing = manager.size_for_host()
+        sized_for, my_cnf = manager.sized_for_memory_mb, manager.my_cnf_path.read_text()
+
+    assert (sizing is not None) is sizes
+    assert set_limits.called is sizes
+    if sizes:
+        expected = calculate_mariadb_memory(host_memory_mb)
+        assert sized_for == host_memory_mb
+        assert f"innodb-buffer-pool-size = {expected.innodb_buffer_pool_mb}M" in my_cnf
+        assert f"MemoryMax={expected.memory_max_mb}M" in unit_path.read_text()
+
+
+def test_size_for_host_applies_unit_limits_that_a_deferred_shrink_left(tmp_path) -> None:
+    """tune_to_host writes my.cnf for a smaller share but keeps the old unit until MariaDB shrinks."""
+    manager = _manager()
+    unit_path = tmp_path / "pilot-mariadb.service"
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
+        patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
+        patch.object(type(manager), "unit_path", new_callable=PropertyMock, return_value=unit_path),
+        patch.object(manager, "_total_memory_mb", return_value=4096),
+        patch.object(manager, "_unit_memory_mb", return_value=None),
+        patch.object(manager, "_set_runtime_memory_limits") as set_limits,
+    ):
+        manager.config_dir.mkdir(parents=True)
+        manager.my_cnf_path.write_text("# Managed by Pilot.\n# pilot-sized-for-memory-mb = 4096\n[mysqld]\n")
+        unit_path.write_text(manager._render_unit(calculate_mariadb_memory(4096, memory_share=0.7)))
+        sizing = manager.size_for_host()
+
+    assert sizing == calculate_mariadb_memory(4096)
+    assert set_limits.called
+    assert f"MemoryMax={sizing.memory_max_mb}M" in unit_path.read_text()
+
+
+def test_a_larger_memory_share_gives_mariadb_more_of_the_host(tmp_path) -> None:
+    default = calculate_mariadb_memory(8192)
+    larger = calculate_mariadb_memory(8192, memory_share=0.7)
+
+    assert larger.memory_max_mb > default.memory_max_mb
+    assert larger.innodb_buffer_pool_mb > default.innodb_buffer_pool_mb
+    assert calculate_mariadb_memory(8192, 0.5) == default
+
+
+def test_tune_to_host_drops_a_buffer_pool_size_saved_on_a_larger_host(tmp_path) -> None:
+    manager = _manager()
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
+        patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
+        patch.object(manager, "is_installed", return_value=True),
+        patch.object(manager, "is_provisioned", return_value=True),
+        patch.object(manager, "_total_memory_mb", return_value=4096),
+        patch.object(manager, "_install_unit"),
+        patch.object(manager, "_wait_until_healthy"),
+        patch.object(manager, "_unit_memory_mb", return_value=None),
+        patch.object(manager, "_apply_live_sizing"),
+        patch.object(manager, "_has_released_memory"),
+        patch.object(manager, "_set_runtime_memory_limits"),
+    ):
+        manager.config_dir.mkdir(parents=True)
+        manager.managed_cnf_path.write_text(
+            "[mysqld]\ninnodb-buffer-pool-size = 20480M\ninnodb-buffer-pool-size-max = 21000M\nmax-connections = 80\n"
+        )
+        manager.tune_to_host()
+        managed = manager.managed_cnf_path.read_text()
+
+    assert "innodb-buffer-pool-size" not in managed
+    assert "max-connections = 80" in managed
+
+
+def test_tune_to_host_keeps_the_old_unit_while_the_shrink_waits(tmp_path) -> None:
+    manager = _manager()
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
+        patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
+        patch.object(manager, "is_installed", return_value=True),
+        patch.object(manager, "is_provisioned", return_value=True),
+        patch.object(manager, "_total_memory_mb", return_value=1024),
+        patch.object(manager, "_install_unit") as install_unit,
+        patch.object(manager, "_wait_until_healthy"),
+        patch.object(manager, "_unit_memory_mb", return_value=1_000_000),
+        patch.object(manager, "_apply_live_sizing"),
+        patch.object(manager, "_has_released_memory", return_value=False),
+    ):
+        manager.tune_to_host()
+
+    install_unit.assert_not_called()
+
+
+def test_the_sizing_unit_runs_before_every_mariadb_start(tmp_path) -> None:
+    manager = _manager()
+    with (
+        patch.object(type(manager), "user_unit_dir", new_callable=PropertyMock, return_value=tmp_path),
+        patch(f"{MODULE}.run_command") as run,
+    ):
+        manager.install_sizing_unit()
+
+    unit = (tmp_path / "pilot-mariadb-sizing.service").read_text()
+    assert "Before=pilot-mariadb.service" in unit
+    assert "WantedBy=pilot-mariadb.service" in unit
+    assert unit.split("ExecStart=")[1].split("\n")[0].endswith(" -m pilot.internal.mariadb_startup")
+    assert "RemainAfterExit=yes" in unit
+    assert any("enable" in call.args[0] for call in run.call_args_list)
+
+
+def test_client_command_uses_homebrew_default_socket_on_macos() -> None:
+    manager = _manager()
+
+    with patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True):
+        command = manager._client_command()
+
+    assert command == ["mariadb", "--connect-timeout=5", "-u", "root", "--batch"]
+
+
+@pytest.mark.parametrize("maximum", [256, 512, 4096, None])
+def test_buffer_pool_limits_respect_effective_memory_max(maximum: int | None) -> None:
+    manager = _manager()
+    host_limits = calculate_mariadb_variable_limits(8192)
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
+        patch.object(manager, "_total_memory_mb", return_value=8192),
+        patch.object(manager, "_unit_memory_mb", return_value=maximum),
+    ):
+        limits = manager.variable_limits()
+    expected = host_limits.innodb_buffer_pool_max_mb
+    if maximum is not None:
+        expected = min(expected, maximum - 1)
+    assert limits.innodb_buffer_pool_max_mb == expected
+    assert limits.innodb_buffer_pool_recommended_mb <= expected
+    assert limits.max_connections_max == host_limits.max_connections_max
+
+
+@pytest.mark.parametrize("size_mb", [1024, 1025])
+def test_buffer_pool_setter_rechecks_memory_max_before_writing(tmp_path, size_mb: int) -> None:
+    manager = _manager()
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
+        patch.object(type(manager), "state_dir", new_callable=PropertyMock, return_value=tmp_path),
+        patch.object(manager, "_require_linux_managed_server"),
+        patch.object(manager, "_require_healthy_server"),
+        patch.object(manager, "_total_memory_mb", return_value=8192),
+        patch.object(manager, "_unit_memory_mb", side_effect=[2048, 1024]),
+        patch.object(manager, "ensure_managed_config") as write_config,
+    ):
+        assert manager.variable_limits().innodb_buffer_pool_max_mb >= size_mb
+        with pytest.raises(DatabaseError, match="cannot be greater than 1023"):
+            manager.set_innodb_buffer_pool_size(size_mb)
+    write_config.assert_not_called()
+
+
+@pytest.mark.parametrize("macos", [True, False])
+def test_external_client_command_keeps_the_selected_host_and_port(macos: bool) -> None:
+    manager = MariaDBManager(MariaDBConfig(existing=True, host="db.example.test", port=3307))
+    with patch(
+        "pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=macos
+    ):
+        command = manager._client_command()
+    assert command[-4:] == ["-h", "db.example.test", "-P", "3307"]
+
+
+def test_external_client_command_honors_an_explicit_socket_on_macos() -> None:
+    manager = MariaDBManager(MariaDBConfig(existing=True, socket_path="/tmp/external-mariadb.sock"))
+    with patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=True):
+        command = manager._client_command()
+    assert "--socket=/tmp/external-mariadb.sock" in command
+    assert "-h" not in command
+
+
+def test_admin_sql_connects_within_the_client_timeout_but_lets_the_batch_run_longer() -> None:
+    manager = _manager()
+    with patch("subprocess.run") as run:
+        manager.run_admin_sql("CREATE DATABASE `site`;")
+
+    argv = run.call_args.args[0]
+    assert f"--connect-timeout={manager.client_timeout}" in argv
+    # A clone's CREATE DATABASE and GRANT batch took over 5 s on a loaded host (#847).
+    assert run.call_args.kwargs["timeout"] == manager.admin_sql_timeout > manager.client_timeout
+
+
+def test_provision_checks_for_a_server_while_holding_the_provision_lock(tmp_path) -> None:
+    manager = _manager()
+    events = []
+    lock = MagicMock()
+    lock.return_value.__enter__.side_effect = lambda: events.append("locked")
+    lock.return_value.__exit__.side_effect = lambda *args: events.append("unlocked")
+
+    with (
+        patch("pilot.managers.platform.HostPlatform.is_macos", new_callable=PropertyMock, return_value=False),
+        patch.object(manager, "install"),
+        patch.object(type(manager), "config_dir", new_callable=PropertyMock, return_value=tmp_path),
+        patch.object(manager, "is_provisioned", side_effect=lambda: events.append("checked") or True),
+        patch.object(manager, "_initialize_data_dir") as initialize,
+        patch.object(manager, "install_sizing_unit"),
+        patch.object(manager, "enable_and_start"),
+        patch.object(manager, "_wait_until_reachable"),
+        patch.object(manager, "secure_installation"),
+        patch(f"{MODULE}.exclusive_file_lock", lock),
+    ):
+        manager.provision()
+
+    # A bench initialised in parallel waits, then finds the server the first one created.
+    lock.assert_called_once_with(tmp_path / "provision")
+    assert events == ["locked", "checked", "unlocked"]
+    initialize.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("existing", "is_macos", "host"),
+    [(False, False, "127.0.0.1"), (True, False, "db.example.com"), (False, True, "db.example.com")],
+)
+def test_sites_reach_pilots_server_on_the_loopback_address(existing: bool, is_macos: bool, host: str) -> None:
+    manager = MariaDBManager(MariaDBConfig(host="db.example.com", existing=existing))
+    with patch.object(HostPlatform, "is_macos", new_callable=PropertyMock, return_value=is_macos):
+        assert manager.site_host == host

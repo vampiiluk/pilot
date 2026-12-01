@@ -1,15 +1,27 @@
 <script setup lang="ts">
-import { Badge, Button, Dialog, Dropdown, type DropdownItem, ErrorMessage, Select } from 'frappe-ui'
+import {
+  Alert,
+  Badge,
+  Button,
+  Dialog,
+  Dropdown,
+  type DropdownItem,
+  ErrorMessage,
+  Select,
+} from 'frappe-ui'
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { apiErrorMessage } from '@/api/client'
-import { sitesApi } from '@/api/sites'
-import { tasksApi } from '@/api/tasks'
+
 import EmptyState from '@/components/common/EmptyState.vue'
 import ListSkeleton from '@/components/common/ListSkeleton.vue'
 import Table from '@/components/common/Table.vue'
 import BackupConfigDialog from '@/components/sites/BackupConfigDialog.vue'
 import RestoreBackupDialog from '@/components/sites/RestoreBackupDialog.vue'
+
+import { apiErrorMessage } from '@/api/client'
+import { sitesApi } from '@/api/sites'
+import { tasksApi } from '@/api/tasks'
+import { useObjectStorage } from '@/composables/settings/useObjectStorage'
 import { useSite } from '@/composables/sites/useSite'
 import type { Backup, BackupFile, BackupSchedule } from '@/types/siteBackups'
 import { cronToLabel } from '@/utils/backup'
@@ -34,6 +46,20 @@ const {
   setBackupsPageLength,
 } = useSite(props.siteName)
 
+const {
+  loading: storageLoading,
+  connected: storageConnected,
+  load: loadStorage,
+} = useObjectStorage()
+
+const storageAction = {
+  label: 'Connect storage',
+  variant: 'ghost' as const,
+  onClick: () => {
+    router.push({ name: 'Settings', params: { section: 's3-bucket' } })
+  },
+}
+
 const pageLengths = [20, 50, 100].map((n) => ({ label: `${n} per page`, value: n }))
 
 const backingUp = ref(false)
@@ -41,13 +67,15 @@ const error = ref('')
 
 const configRef = ref<InstanceType<typeof BackupConfigDialog> | null>(null)
 const config = ref<BackupSchedule | null>(null)
-const enabled = computed(() => !!config.value?.schedule)
+const isDefault = computed(() => !!config.value?.retention?.calendar_rotation)
+const enabled = computed(() => !!config.value?.schedule || isDefault.value)
 
-const scheduleSummary = computed(() =>
-  enabled.value
+const scheduleSummary = computed(() => {
+  if (isDefault.value) return 'Daily, with the default retention policy.'
+  return enabled.value
     ? `${cronToLabel(config.value?.schedule)}.`
-    : 'Manual backups are kept until you delete them.',
-)
+    : 'Manual backups are kept until you delete them.'
+})
 
 const loadConfig = async () => {
   try {
@@ -197,20 +225,31 @@ const confirmDelete = async () => {
 onMounted(() => {
   loadBackups()
   loadConfig()
+  loadStorage()
 })
 </script>
 
 <template>
-  <div class="flex sm:flex-row flex-col sm:justify-between sm:items-center gap-3 mb-4">
+  <Alert
+    v-if="!storageLoading && !storageConnected"
+    class="mb-4 border border-outline-gray-2"
+    theme="blue"
+    title="Backups stay on this server"
+    :dismissible="false"
+    :primary-action="storageAction"
+  />
+
+  <div class="flex sm:flex-row flex-col sm:justify-between sm:items-center gap-3 mb-3">
     <div>
-      <p class="font-medium text-ink-gray-8">Automated backups</p>
-      <p class="mt-0.5 text-ink-gray-5 text-p-sm">{{ scheduleSummary }}</p>
+      <p class="text-base-medium text-ink-gray-8">Automated backups</p>
+      <p class="mt-1.5 text-ink-gray-5 text-sm">{{ scheduleSummary }}</p>
     </div>
 
     <div class="flex items-center gap-2 shrink-0">
       <Button @click="configRef?.open()">
         {{ enabled ? 'Configure' : 'Enable' }}
       </Button>
+
       <Button :loading="backingUp" @click="backupNow">
         <template #prefix><span class="size-4 lucide-archive" /></template>
         Back up now
@@ -222,7 +261,7 @@ onMounted(() => {
 
   <ErrorMessage v-if="error" :message="error" class="mb-4" />
 
-  <ListSkeleton v-if="backupsLoading" :rows="5" />
+  <ListSkeleton v-if="backupsLoading && !backups.length" :rows="5" />
 
   <EmptyState
     v-else-if="!backups.length"
@@ -264,32 +303,36 @@ onMounted(() => {
 
     <div v-if="backupsHasMore || backups.length > 20" class="flex items-center gap-3 mt-2 px-1">
       <Select
+        side="bottom"
         size="sm"
         :model-value="backupsLimit"
+        :disabled="backupsLoading"
         :options="pageLengths"
         @update:model-value="(value) => setBackupsPageLength(Number(value))"
       />
 
       <span class="text-ink-gray-5 text-sm">{{ backups.length }} backups</span>
 
-      <Button v-if="backupsHasMore" class="ml-auto" @click="loadMoreBackups">Load more</Button>
+      <Button v-if="backupsHasMore" class="ml-auto" :loading="backupsLoading" @click="loadMoreBackups">Load more</Button>
     </div>
   </template>
 
   <Dialog v-model="showDelete" title="Delete Backup" size="sm">
-    <p class="text-ink-gray-7 text-sm">
+    <p class="text-ink-gray-7 text-p-base">
       Delete the backup from
       <strong>{{ deleteTarget ? fmtDateTime(deleteTarget.created_at) : '' }}</strong>? This cannot
       be undone.
     </p>
 
     <ErrorMessage v-if="deleteError" :message="deleteError" class="mt-2" />
+
     <template #actions>
       <div class="flex justify-end gap-2">
         <Button variant="ghost" @click="showDelete = false">Cancel</Button>
-        <Button variant="solid" theme="red" :loading="deleting" @click="confirmDelete"
-          >Delete</Button
-        >
+
+        <Button variant="solid" theme="red" :loading="deleting" @click="confirmDelete">
+          Delete
+        </Button>
       </div>
     </template>
   </Dialog>

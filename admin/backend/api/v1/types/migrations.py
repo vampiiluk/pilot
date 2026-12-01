@@ -18,7 +18,20 @@ MigrationStateName = Literal[
     "revert_failed",
     "completed",
     "reverted",
+    "dismissed",
+    "stopped",
 ]
+
+
+AppStepStatus = Literal["pending", "running", "success", "failed", "skipped"]
+
+
+class MigrationChainLink(TypedDict):
+    command: str
+    task_id: str
+    site: NotRequired[str]
+    started_at: NotRequired[str]
+    finished_at: NotRequired[str]
 
 
 class MigrationApp(TypedDict):
@@ -28,6 +41,9 @@ class MigrationApp(TypedDict):
     updated_sha: str | None
     target_sha: str | None
     target_kind: Literal["tag", "commit"]
+    has_migrate_changes: bool
+    validate_status: AppStepStatus
+    update_status: AppStepStatus
     compare_url: str | None
 
 
@@ -62,10 +78,11 @@ class MigrationDiagnosis(TypedDict):
 
 
 class MigrationDecision(TypedDict):
-    action: Literal["bypass_patch"]
-    site: str | None
-    patch: str
+    action: Literal["bypass_patch", "dismiss", "stop"]
     at: str
+    site: NotRequired[str | None]
+    patch: NotRequired[str]
+    state: NotRequired[MigrationStateName]
 
 
 class MigrationTaskLog(TypedDict):
@@ -73,6 +90,7 @@ class MigrationTaskLog(TypedDict):
     label: str
     site: str | None
     status: TaskStatus | None
+    activity: str | None
 
 
 class MigrationPendingAction(TypedDict):
@@ -98,10 +116,11 @@ class MigrationSummary(TypedDict):
     return_state: MigrationStateName | None
     root_task_id: str | None
     task_ids: dict[str, str]
-    chain: list[dict]
+    chain: list[MigrationChainLink]
     revert_checkpoints: dict[str, bool]
     decisions: list[MigrationDecision]
     can_restore: bool
+    can_stop: bool
     task_logs: list[MigrationTaskLog]
     pending_action: MigrationPendingAction | None
 

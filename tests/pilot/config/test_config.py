@@ -1,4 +1,5 @@
 import copy
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -135,22 +136,23 @@ def test_toml_writer_includes_watch_admin_js() -> None:
     assert "watch_admin_js = true" in toml
 
 
-def test_allow_developer_mode_defaults_to_disabled() -> None:
-    config = load_from_dict(copy.deepcopy(MINIMAL_VALID_DATA))
-    assert config.allow_developer_mode is False
-
-
-def test_allow_developer_mode_can_be_enabled() -> None:
+def test_removed_allow_developer_mode_is_still_accepted() -> None:
     data = copy.deepcopy(MINIMAL_VALID_DATA)
     data["bench"]["allow_developer_mode"] = True
+    assert BenchConfig.unknown_config_paths(data) == []
+
+
+def test_code_editor_is_on_by_default() -> None:
+    config = load_from_dict(copy.deepcopy(MINIMAL_VALID_DATA))
+    assert config.enable_code_editor is True
+
+
+def test_code_editor_can_be_turned_off() -> None:
+    data = copy.deepcopy(MINIMAL_VALID_DATA)
+    data["bench"]["enable_code_editor"] = False
     config = load_from_dict(data)
-    assert config.allow_developer_mode is True
-
-
-def test_toml_writer_includes_allow_developer_mode() -> None:
-    config = BenchConfig._from_dict(copy.deepcopy(MINIMAL_VALID_DATA))
-    config.allow_developer_mode = True
-    assert "allow_developer_mode = true" in config.dumps()
+    assert config.enable_code_editor is False
+    assert "enable_code_editor = false" in config.dumps()
 
 
 def test_rule_1_required_fields_bench_name_missing() -> None:
@@ -420,6 +422,64 @@ def test_production_enabled_requires_process_manager() -> None:
     data["admin"] = {"domain": "admin.example.com"}
     with pytest.raises(ConfigError):
         load_from_dict(data)
+
+
+def test_production_sandbox_round_trips() -> None:
+    data = copy.deepcopy(MINIMAL_VALID_DATA)
+    data["production"] = {"enabled": True, "process_manager": "systemd", "sandbox": True}
+    config = load_from_dict(tomllib.loads(load_from_dict(data).dumps()))
+    assert config.production.sandbox is True
+
+
+def test_production_sandbox_is_unset_and_unwritten_by_default() -> None:
+    config = load_from_dict(copy.deepcopy(MINIMAL_VALID_DATA))
+    assert config.production.sandbox is None
+    assert "sandbox" not in config.dumps()
+
+
+def test_an_explicit_false_is_written_and_kept() -> None:
+    data = copy.deepcopy(MINIMAL_VALID_DATA)
+    data["production"] = {"enabled": True, "process_manager": "systemd", "sandbox": False}
+    written = tomllib.loads(load_from_dict(data).dumps())
+    assert written["production"]["sandbox"] is False
+    assert load_from_dict(written).production.is_sandboxed is False
+
+
+@pytest.mark.parametrize(
+    "production, expected",
+    [
+        ({"enabled": True, "process_manager": "systemd"}, False),
+        ({"enabled": True, "process_manager": "supervisor"}, False),
+        ({"enabled": False}, False),
+        ({"enabled": True, "process_manager": "systemd", "sandbox": False}, False),
+        ({"enabled": True, "process_manager": "systemd", "sandbox": True}, True),
+    ],
+)
+def test_only_a_bench_that_sets_the_sandbox_is_sandboxed(production: dict, expected: bool) -> None:
+    data = copy.deepcopy(MINIMAL_VALID_DATA)
+    data["production"] = production
+    data["admin"] = {"domain": "admin.example.com"}
+    assert load_from_dict(data).production.is_sandboxed is expected
+
+
+def test_production_sandbox_needs_systemd() -> None:
+    data = copy.deepcopy(MINIMAL_VALID_DATA)
+    data["production"] = {"enabled": True, "process_manager": "supervisor", "sandbox": True}
+    with pytest.raises(ConfigError, match="systemd"):
+        load_from_dict(data)
+
+
+def test_production_sandbox_refuses_a_table() -> None:
+    data = copy.deepcopy(MINIMAL_VALID_DATA)
+    data["production"] = {"enabled": True, "process_manager": "systemd", "sandbox": {"enabled": False}}
+    with pytest.raises(ConfigError, match="true or false"):
+        load_from_dict(data)
+
+
+def test_production_sandbox_can_be_set_before_production_is() -> None:
+    data = copy.deepcopy(MINIMAL_VALID_DATA)
+    data["production"] = {"enabled": False, "sandbox": True}
+    assert load_from_dict(data).production.sandbox is True
 
 
 def test_lite_defaults_to_off() -> None:

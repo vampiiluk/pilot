@@ -1,12 +1,22 @@
 <script setup lang="ts">
 import { useTranslation } from '../translation'
-import { getAccountUrl, reconcilePaymentSetup, removePaymentMethod } from '@frappe/cloud-sdk/api'
-import { Button, ErrorMessage } from 'frappe-ui'
+import { reconcilePaymentSetup, removePaymentMethod } from '@frappe/cloud-sdk/api'
+import type { PlanOption } from '@frappe/cloud-sdk'
+import { Button, ErrorMessage, Tooltip, toast } from 'frappe-ui'
 import { computed, ref, watch } from 'vue'
 import AddPaymentCard from '../components/AddPaymentCard.vue'
+import AiCreditsMeter from '../components/AiCreditsMeter.vue'
+import BillingNotice from '../components/BillingNotice.vue'
+import BillingSummary from '../components/BillingSummary.vue'
 import BillingProfileCard from '../components/BillingProfileCard.vue'
+import ChangePlanCard from '../components/ChangePlanCard.vue'
+import InvoiceList from '../components/InvoiceList.vue'
 import Panel from '../components/Panel.vue'
+import PlanCard from '../components/PlanCard.vue'
+import PlanMoveCard from '../components/PlanMoveCard.vue'
+import TrialCard from '../components/TrialCard.vue'
 import { openExternal } from '../external'
+import { formatDate, useInvoicePayment } from '../invoicePayment'
 import { useErrorMessage, type Store } from '../store'
 
 const __ = useTranslation()
@@ -20,20 +30,25 @@ interface Props {
 const props = defineProps<Props>()
 const store = props.store
 
-const flow = ref('')
-const removing = ref(false)
-const removeError = ref('')
-const openingChangePlan = ref(false)
-const changePlanError = ref('')
+type Step = 'plan' | 'profile' | 'payment'
+
+const flow = ref<'' | Step | 'moving'>('')
+// The steps of the open flow. Billing details and the payment method show only when Central still needs them.
+const steps = ref<Step[]>([])
+const replacingCard = ref('')
+const replaceError = ref('')
 const paymentSetupError = ref('')
 
 const load = async () => {
   paymentSetupError.value = ''
+  store.loadAccountLinks()
   await store.loadBilling(true)
+  // A trial has no invoices yet.
+  if (!store.isOnTrial()) store.loadInvoices()
 
   try {
     const result = await reconcilePaymentSetup()
-    if (result.activated.length) await store.loadBilling(true)
+    if (result.activated) await store.loadBilling(true)
   } catch (exception) {
     paymentSetupError.value = getErrorMessage(exception)
   }
@@ -51,62 +66,105 @@ const billing = computed(() => store.state.billing)
 const error = computed(() => store.state.billingError)
 const loadFailed = computed(() => Boolean(error.value) && !billing.value)
 const plan = computed(() => billing.value?.plan)
-
-const planSubtitle = computed(() => {
-  if (plan.value?.subtitle) return plan.value.subtitle
-
-  return Object.values(plan.value?.specs || {})
-    .filter(Boolean)
-    .join(' · ')
+const trial = computed(() => billing.value?.trial)
+const daysLeft = computed(() => {
+  const days = trial.value?.days_left ?? 0
+  if (days <= 0) return __('Ends today')
+  return days === 1 ? __('1 day left') : __('{0} days left', [days])
 })
 
-const startPayment = () => {
-  removeError.value = ''
-  flow.value = billing.value?.profile_complete ? 'payment' : 'profile'
+const isAddingPayment = computed(() => flow.value === 'profile' || flow.value === 'payment')
+
+const stepLabel = (step: Step) =>
+  steps.value.length > 1 ? __('Step {0} of {1}', [steps.value.indexOf(step) + 1, steps.value.length]) : ''
+
+// Kept here, because the trial is gone once the card converts it.
+const chosenPlan = ref<PlanOption | null>(null)
+
+const openSteps = (firstSteps: Step[]) => {
+  replaceError.value = ''
+  chosenPlan.value = null
+  const needsPayment = !billing.value?.payment_method
+  const needsProfile = needsPayment && !billing.value?.profile_complete
+  steps.value = [...firstSteps]
+  if (needsProfile) steps.value.push('profile')
+  if (needsPayment) steps.value.push('payment')
+  flow.value = steps.value[0]
 }
 
-const removeCard = async () => {
-  if (removing.value || !billing.value?.payment_method) return
+const startUpgrade = () => openSteps(['plan'])
 
-  removing.value = true
-  removeError.value = ''
+// The new card is added first, so a paid site is never left without a way to pay.
+const changeCard = () => {
+  replacingCard.value = billing.value?.payment_method?.name || ''
+  if (!replacingCard.value) return openSteps([])
+
+  replaceError.value = ''
+  steps.value = ['payment']
+  flow.value = 'payment'
+}
+
+const nextStep = (current: Step) => {
+  flow.value = steps.value[steps.value.indexOf(current) + 1] || ''
+}
+
+const onPlanChosen = async (plan: PlanOption) => {
+  chosenPlan.value = plan
+  if (!billing.value?.payment_method) return nextStep('plan')
+
+  // A team whose card is already active converts as soon as the plan fits its spending limit.
+  await store.loadBilling(true)
+  flow.value = billing.value?.trial ? '' : 'moving'
+}
+
+const finishPayment = async () => {
+  flow.value = ''
+  toast.success(__('Payment method added.'))
+
+  await removeReplacedCard()
+  await store.loadBilling(true)
+  if (chosenPlan.value && !billing.value?.trial) flow.value = 'moving'
+}
+
+const removeReplacedCard = async () => {
+  const replaced = replacingCard.value
+  replacingCard.value = ''
+  if (!replaced) return
 
   try {
-    await removePaymentMethod(billing.value.payment_method.name)
-    await store.loadBilling(true)
+    await removePaymentMethod(replaced)
   } catch (exception) {
-    removeError.value = getErrorMessage(exception)
-  } finally {
-    removing.value = false
+    replaceError.value = getErrorMessage(exception)
   }
 }
 
-const openChangePlan = async () => {
-  if (openingChangePlan.value) return
+// A pending move also shows after the dialog reopens, for example when the card was added in a new tab.
+const isMoving = computed(
+  () => flow.value === 'moving' || (!flow.value && Boolean(billing.value?.plan_change?.progress_url)),
+)
+const movingPlan = computed(() => chosenPlan.value?.title || billing.value?.plan_change?.plan || '')
 
-  openingChangePlan.value = true
-  changePlanError.value = ''
-
-  try {
-    const response = store.state.context?.account_url
-      ? { url: store.state.context.account_url }
-      : await getAccountUrl()
-
-    if (!response?.url) throw new Error(__('Central is not configured.'))
-
-    openExternal(response.url)
-  } catch (exception) {
-    changePlanError.value = getErrorMessage(exception)
-  } finally {
-    openingChangePlan.value = false
-  }
+const editDetails = () => {
+  steps.value = ['profile']
+  flow.value = 'profile'
 }
+
+const changePlan = () => {
+  steps.value = []
+  flow.value = 'plan'
+}
+
+const changePlanUrl = computed(() => store.state.accountLinks?.change_plan)
+
+const invoicePayment = useInvoicePayment(async () => {
+  await Promise.all([store.loadInvoices(), store.loadBilling(true)])
+})
 </script>
 
 <template>
   <Panel
     :title="__('Billing')"
-    :description="__('Your plan, credit and payment method.')"
+    :description="trial ? __('Your free trial and plan.') : __('Your plan, next payment and invoices.')"
     :loading="!billing && !error"
     :error="loadFailed ? error : ''"
     :error-title="__(`Couldn't load billing`)"
@@ -135,121 +193,109 @@ const openChangePlan = async () => {
       <Button
         class="mt-5"
         icon-right="lucide-arrow-up-right"
-        :disabled="openingChangePlan"
-        :label="openingChangePlan ? __('Opening…') : __('View plans')"
-        @click="openChangePlan"
+        :disabled="!changePlanUrl"
+        :label="__('View plans')"
+        @click="openExternal(changePlanUrl)"
       />
 
-      <ErrorMessage :message="changePlanError" class="mt-2" />
+      <ErrorMessage :message="store.state.accountLinksError" class="mt-2" />
     </div>
 
     <div v-else-if="billing" class="space-y-4">
       <ErrorMessage :message="loadFailed ? '' : error" />
       <ErrorMessage :message="paymentSetupError" />
 
+      <TrialCard
+        v-if="trial"
+        :trial="trial"
+        :is-upgrading="Boolean(flow)"
+        @upgrade="startUpgrade"
+      />
+
       <section
-        class="grid grid-cols-1 items-center gap-x-4 rounded-6 border border-outline-gray-2 p-5 sm:grid-cols-[minmax(0,1fr)_auto]"
+        v-if="chosenPlan && isAddingPayment"
+        class="flex items-center gap-3 rounded-6 border border-outline-gray-1.5 px-4 py-3"
       >
-        <p class="text-base-semibold text-ink-gray-8">
-          {{ plan.name ? __("{0} plan", [plan.name]) : __("Current plan") }}
-        </p>
+        <div class="min-w-0 flex-1">
+          <p class="text-sm text-ink-gray-5">{{ __("Upgrading to") }}</p>
+          <p class="mt-0.5 text-base-medium text-ink-gray-8">
+            {{ chosenPlan.title }}
+            <span class="tabular-nums text-ink-gray-6">· {{ chosenPlan.price }}</span>
+          </p>
+        </div>
 
-        <p class="col-start-1 mt-1 text-sm text-ink-gray-5">{{ planSubtitle }}</p>
-
-        <Button
-          class="mt-3 justify-self-start sm:col-start-2 sm:row-span-2 sm:row-start-1 sm:mt-0"
-          icon-right="lucide-arrow-up-right"
-          :disabled="openingChangePlan"
-          :label="openingChangePlan ? __('Opening…') : __('Change plan')"
-          @click="openChangePlan"
-        />
-
-        <ErrorMessage :message="changePlanError" class="mt-2 sm:col-span-2" />
+        <Button :label="__('Change plan')" @click="flow = 'plan'" />
       </section>
-
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(14rem,1fr))] gap-3">
-        <section class="rounded-6 border border-outline-gray-2 p-5">
-          <p class="text-p-sm text-ink-gray-5">{{ __("Estimated this cycle") }}</p>
-
-          <p class="mt-1.5 text-2xl-semibold tabular-nums text-ink-gray-9">
-            {{ billing.estimate?.amount ?? "—" }}
-          </p>
-
-          <p class="mt-1.5 text-p-sm text-ink-gray-5">{{ billing.estimate?.note }}</p>
-        </section>
-
-        <section class="rounded-6 border border-outline-gray-2 p-5">
-          <p class="text-p-sm text-ink-gray-5">{{ __("Trial credit") }}</p>
-
-          <p class="mt-1.5 text-2xl-semibold tabular-nums text-ink-gray-9">
-            {{ billing.credit?.amount ?? "—" }}
-          </p>
-
-          <p
-            class="mt-1.5 flex items-center gap-1.5 text-p-sm"
-            :class="billing.credit?.warning ? 'text-ink-amber-6' : 'text-ink-gray-5'"
-          >
-            <span
-              v-if="billing.credit?.warning"
-              class="lucide-triangle-alert size-3.5 shrink-0"
-              aria-hidden="true"
-            />
-            {{ billing.credit?.note }}
-          </p>
-        </section>
-      </div>
 
       <BillingProfileCard
         v-if="flow === 'profile'"
         :store="store"
+        :step="stepLabel('profile')"
         @close="flow = ''"
-        @saved="flow = 'payment'"
+        @saved="nextStep('profile')"
       />
 
-      <AddPaymentCard v-else-if="flow === 'payment'" :store="store" @close="flow = ''" />
+      <AddPaymentCard
+        v-else-if="flow === 'payment'"
+        :store="store"
+        :step="stepLabel('payment')"
+        @close="flow = ''"
+        @added="finishPayment"
+      />
 
-      <section
-        v-else
-        class="grid grid-cols-1 items-center gap-x-4 rounded-6 border border-outline-gray-2 p-5 sm:grid-cols-[minmax(0,1fr)_auto]"
-      >
-        <p class="flex items-center gap-2 text-base-medium text-ink-gray-8">
-          <span
-            v-if="billing.payment_method"
-            class="lucide-credit-card size-4 shrink-0 text-ink-gray-5"
-            aria-hidden="true"
-          />
-          {{ billing.payment_method
-              ? billing.payment_method.label
-              : __("No payment method yet") }}
-        </p>
+      <ChangePlanCard
+        v-if="flow === 'plan'"
+        :store="store"
+        :step="stepLabel('plan')"
+        @close="flow = ''"
+        @chosen="onPlanChosen"
+      />
 
-        <p class="col-start-1 mt-0.5 text-p-sm text-ink-gray-5">
-          {{ billing.payment_method
-              ? __("Used for your monthly bill.")
-              : __(
-                  "You're on trial credit. Add a payment method to keep this site running after it.",
-                ) }}
-        </p>
+      <PlanMoveCard v-else-if="isMoving" :store="store" :plan="movingPlan" />
 
-        <Button
-          v-if="billing.payment_method"
-          class="mt-3 justify-self-start sm:col-start-2 sm:row-span-2 sm:row-start-1 sm:mt-0"
-          :loading="removing"
-          :label="__('Remove')"
-          @click="removeCard"
+      <PlanCard v-else-if="!isAddingPayment && trial" :name="__('Free trial')" :subtitle="plan.subtitle">
+        <template v-if="trial.state !== 'Ended'" #aside>
+          <Tooltip :text="__('Ends on {0}', [formatDate(trial.ends_on)])">
+            <span
+              tabindex="0"
+              class="cursor-default rounded-4 text-base tabular-nums text-ink-gray-7 underline decoration-outline-gray-3 decoration-dotted underline-offset-4"
+            >
+              {{ daysLeft }}
+            </span>
+          </Tooltip>
+        </template>
+
+        <AiCreditsMeter v-if="billing.ai_credits" :credits="billing.ai_credits">
+          <Button v-if="!flow" :label="__('Upgrade')" @click="startUpgrade" />
+        </AiCreditsMeter>
+      </PlanCard>
+
+      <template v-if="!trial && !flow && !isMoving">
+        <BillingNotice
+          :billing="billing"
+          :invoices="store.state.invoices"
+          :payment="invoicePayment"
+          :billing-url="store.state.accountLinks?.billing"
+          @change-card="changeCard"
         />
 
-        <Button
-          v-else
-          class="mt-3 justify-self-start sm:col-start-2 sm:row-span-2 sm:row-start-1 sm:mt-0"
-          variant="solid"
-          icon-left="lucide-plus"
-          :label="__('Add payment method')"
-          @click="startPayment"
+        <BillingSummary
+          :billing="billing"
+          @change-plan="changePlan"
+          @change-card="changeCard"
+          @edit-details="editDetails"
         />
 
-        <ErrorMessage :message="removeError" class="mt-2 sm:col-span-2" />
-      </section>
+        <ErrorMessage :message="replaceError" />
+
+        <InvoiceList
+          class="pt-3"
+          :invoices="store.state.invoices"
+          :error="store.state.invoicesError"
+          :payment="invoicePayment"
+          @retry="store.loadInvoices"
+        />
+      </template>
     </div>
   </Panel>
 </template>

@@ -1,16 +1,20 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import { Button, Checkbox, Dialog, ErrorMessage, Select, Spinner, TextInput } from 'frappe-ui'
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  ErrorMessage,
+  Select,
+  Spinner,
+  TextInput,
+  toast,
+} from 'frappe-ui'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 
 import AppIcon from '@/components/apps/AppIcon.vue'
 
-import { apiErrorMessage } from '@/api/client'
-import { appsApi } from '@/api/apps'
-import { sitesApi } from '@/api/sites'
-import { useAppRegistry } from '@/composables/apps/useAppRegistry'
-import { buildSiteAppChoices } from '@/utils/siteApps'
-import type { AppInfo } from '@/types/apps'
-import { errorMessage } from '@/utils/error'
+import { useNewSite } from '@/composables/sites/useNewSite'
+import { useSiteTemplates } from '@/composables/sites/useSiteTemplates'
 import type { SiteResource } from '@/types/sites'
 
 interface Props {
@@ -28,20 +32,55 @@ interface Emits {
 const emit = defineEmits<Emits>()
 const open = defineModel<boolean>()
 
-const { registry, load: loadRegistry } = useAppRegistry()
-const benchApps = ref<AppInfo[]>([])
+const {
+  name: newSiteName,
+  prefix: sitePrefix,
+  wildcardDomains,
+  suffix: selectedSuffix,
+  selectedApps,
+  appSearch,
+  loading,
+  creating,
+  error,
+  hasSingleDomain,
+  availableApps,
+  filteredApps,
+  reset,
+  toggleApp,
+  create,
+} = useNewSite()
 
-const newSiteName = ref('')
-const sitePrefix = ref('')
-const wildcardDomains = ref<string[]>([])
-const selectedSuffix = ref('')
-const loading = ref(false)
-const creating = ref(false)
-const error = ref('')
+const siteTemplates = reactive(useSiteTemplates(availableApps, selectedApps))
+const namingTemplate = ref(false)
+const templateName = ref('')
+const templateNameInput = ref<InstanceType<typeof TextInput> | null>(null)
 
-const selectedApps = ref<string[]>([])
+const startNamingTemplate = () => {
+  templateName.value = ''
+  namingTemplate.value = true
+  nextTick(() => templateNameInput.value?.focus())
+}
 
-const hasSingleDomain = computed(() => wildcardDomains.value.length === 1)
+// With no templates yet there is no Template field, so the offer to save one
+// sits beside the app count once apps are selected.
+const canOfferFirstTemplate = computed(
+  () => !siteTemplates.templates.length && !namingTemplate.value && selectedApps.value.length > 0,
+)
+
+const activeTemplate = computed({
+  get: () => siteTemplates.active?.name ?? null,
+  set: (name) => name && siteTemplates.apply(name),
+})
+
+const saveTemplate = async () => {
+  const name = templateName.value.trim()
+  if (!name) return
+  if (name.includes('/')) {
+    toast.error("A template name can't contain '/'.")
+    return
+  }
+  if (await siteTemplates.save(name)) namingTemplate.value = false
+}
 
 // Fade only the edges that can still scroll, so a clipped row reads as "more
 // below" and the last app is never dimmed at rest.
@@ -56,102 +95,37 @@ const updateFadeEdges = () => {
   fadeEdges.value = top && bottom ? 'both' : top ? 'top' : bottom ? 'bottom' : ''
 }
 
-const availableApps = computed(() => buildSiteAppChoices(registry.value, benchApps.value))
-
-// Also `loading`: apps resolve while the spinner is still up, so the rows only
-// exist once it flips.
-watch([availableApps, loading], () => nextTick(updateFadeEdges))
-
-watch([sitePrefix, selectedSuffix], () => {
-  if (wildcardDomains.value.length && sitePrefix.value) {
-    newSiteName.value = `${sitePrefix.value.trim()}${selectedSuffix.value}`
-  } else {
-    newSiteName.value = ''
-  }
-})
+// Also the loading flags: apps resolve while the spinner is still up, so the
+// rows only exist once they flip.
+watch([filteredApps, loading, () => siteTemplates.loaded], () => nextTick(updateFadeEdges))
 
 watch(open, (visible) => {
   if (!visible) return
+  namingTemplate.value = false
   reset()
+  siteTemplates.load()
 })
 
-const reset = async () => {
-  newSiteName.value = ''
-  sitePrefix.value = ''
-  error.value = ''
-  selectedApps.value = []
-  loading.value = true
-  await Promise.all([loadWildcardDomains(), loadRegistry(), loadBenchApps()])
-  loading.value = false
-}
-
-const loadBenchApps = async () => {
-  try {
-    benchApps.value = await appsApi.installed()
-  } catch {
-    benchApps.value = []
-  }
-}
-
-const toggleApp = (name: string) => {
-  const index = selectedApps.value.indexOf(name)
-  if (index === -1) selectedApps.value.push(name)
-  else selectedApps.value.splice(index, 1)
-}
-
-const loadWildcardDomains = async () => {
-  try {
-    const { domains } = await sitesApi.domains.wildcardList()
-    wildcardDomains.value = domains || []
-    selectedSuffix.value = wildcardDomains.value[0] || ''
-  } catch {
-    wildcardDomains.value = []
-  }
-}
-
-const validate = (name: string) => {
-  if (!name) return 'Site name is required.'
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9\-.]*[a-zA-Z0-9]$|^[a-zA-Z0-9]$/.test(name))
-    return 'Site name must be a valid hostname.'
-  return null
+const close = () => {
+  open.value = false
 }
 
 const submit = async () => {
-  const name = newSiteName.value.trim()
-  const validationError = validate(name)
-  if (validationError) {
-    error.value = validationError
-    return
-  }
+  const taskId = await create()
+  if (!taskId) return
 
-  creating.value = true
-  error.value = ''
-  try {
-    const result = await sitesApi.create({
-      name,
-      apps: selectedApps.value,
-    })
-    if (result.task_id) {
-      open.value = false
-      emit('started', result.task_id)
-    } else {
-      error.value = apiErrorMessage(result, 'Could not create site.')
-    }
-  } catch (caught) {
-    error.value = errorMessage(caught, 'Could not create site.')
-  } finally {
-    creating.value = false
-  }
+  close()
+  emit('started', taskId)
 }
 </script>
 
 <template>
   <Dialog v-model="open" title="New Site" size="2xl">
-    <div v-if="loading" class="flex justify-center items-center h-80">
+    <div v-if="loading || !siteTemplates.loaded" class="flex justify-center items-center h-80">
       <Spinner size="lg" class="text-ink-gray-4" />
     </div>
 
-    <div v-else @pointerdown.stop class="space-y-5">
+    <div v-else @pointerdown.stop class="space-y-6">
       <!-- Site name -->
       <!-- Without wildcard site name -->
       <TextInput
@@ -162,7 +136,7 @@ const submit = async () => {
         @keyup.enter="submit"
       />
       <div v-else class="space-y-1.5">
-        <span class="text-ink-gray-7 text-p-sm-medium">Site name</span>
+        <span class="text-ink-gray-7 text-p-base-medium">Site name</span>
         <div class="flex items-stretch gap-2">
           <TextInput
             v-model="sitePrefix"
@@ -180,6 +154,7 @@ const submit = async () => {
 
           <!-- Multiple wildcards available -->
           <Select
+            side="bottom"
             v-if="!hasSingleDomain"
             v-model="selectedSuffix"
             class="w-48 shrink-0"
@@ -189,18 +164,90 @@ const submit = async () => {
 
         <p class="mt-1.5 text-ink-gray-5 text-p-sm">
           Web address:
-          <span class="font-medium text-ink-gray-7"
-            >{{ newSiteName || `mysite${selectedSuffix}` }}</span
-          >
+          <span class="font-medium text-ink-gray-7">
+            {{ newSiteName || `mysite${selectedSuffix}` }}
+          </span>
+        </p>
+      </div>
+
+      <!-- Template -->
+      <div
+        v-if="availableApps.length && (namingTemplate || siteTemplates.templates.length)"
+        class="space-y-1.5"
+      >
+        <div v-if="namingTemplate" class="flex items-end gap-2">
+          <TextInput
+            ref="templateNameInput"
+            v-model="templateName"
+            class="flex-1 min-w-0"
+            label="Template name"
+            placeholder="ERPNext setup"
+            maxlength="50"
+            @keyup.enter="saveTemplate"
+          />
+          <Button
+            :label="siteTemplates.find(templateName) ? 'Update' : 'Save'"
+            :loading="siteTemplates.saving"
+            :disabled="!templateName.trim()"
+            @click="saveTemplate"
+          />
+          <Button variant="ghost" label="Cancel" @click="namingTemplate = false" />
+        </div>
+        <div v-else class="flex items-end gap-2">
+          <Select
+            v-model="activeTemplate"
+            side="bottom"
+            class="flex-1 min-w-0"
+            label="Template"
+            placeholder="Choose a template"
+            :options="siteTemplates.options"
+          />
+          <Button
+            v-if="activeTemplate"
+            variant="ghost"
+            icon="lucide-trash-2"
+            label="Delete template"
+            tooltip="Delete template"
+            @click="siteTemplates.remove(activeTemplate)"
+          />
+          <Button
+            v-else
+            label="Save as template"
+            :disabled="!selectedApps.length"
+            @click="startNamingTemplate"
+          />
+        </div>
+
+        <p v-if="siteTemplates.missingApps.length" class="text-ink-gray-5 text-p-sm">
+          Not available on this bench: {{ siteTemplates.missingApps.join(', ') }}
         </p>
       </div>
 
       <!-- Choose apps -->
       <div v-if="availableApps.length">
         <div class="flex justify-between items-center mb-2">
-          <span class="text-ink-gray-7 text-p-sm-medium">Choose apps</span>
-          <span class="text-ink-gray-5 text-xs"> {{ selectedApps.length }} selected </span>
+          <span class="text-ink-gray-7 text-p-base-medium">Choose apps</span>
+          <div class="flex items-center gap-2">
+            <Button
+              v-if="canOfferFirstTemplate"
+              variant="ghost"
+              size="sm"
+              label="Save as template"
+              @click="startNamingTemplate"
+            />
+            <span class="text-ink-gray-5 text-xs"> {{ selectedApps.length }} selected </span>
+          </div>
         </div>
+
+        <TextInput v-model="appSearch" class="mb-2" placeholder="Search apps" autocomplete="off">
+          <template #prefix>
+            <span class="size-4 text-ink-gray-5 lucide-search" />
+          </template>
+        </TextInput>
+
+        <p v-if="!filteredApps.length" class="py-6 text-ink-gray-5 text-p-sm text-center">
+          No apps match "{{ appSearch }}"
+        </p>
 
         <div
           ref="appList"
@@ -209,15 +256,10 @@ const submit = async () => {
           @scroll.passive="updateFadeEdges"
         >
           <button
-            v-for="app in availableApps"
+            v-for="app in filteredApps"
             :key="app.name"
             type="button"
-            class="flex items-center gap-3 px-2 py-2 border rounded-4 min-w-0 text-left transition-colors hover:bg-surface-alpha-gray-1"
-            :class="
-              selectedApps.includes(app.name)
-                ? 'border-outline-gray-2'
-                : 'border-transparent '
-            "
+            class="flex items-center gap-3 px-2 py-2 rounded-4 min-w-0 text-left transition-colors hover:bg-surface-alpha-gray-1"
             @click="toggleApp(app.name)"
           >
             <AppIcon :name="app.name" size="lg" />
@@ -241,7 +283,7 @@ const submit = async () => {
       <ErrorMessage v-if="error" class="mt-1" :message="error" />
 
       <div class="flex justify-end gap-2">
-        <Button @click="open = false">Cancel</Button>
+        <Button @click="close">Cancel</Button>
         <Button variant="solid" :loading="creating" @click="submit" :disabled="!newSiteName"
           >Create Site</Button
         >

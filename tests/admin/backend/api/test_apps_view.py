@@ -229,7 +229,7 @@ def test_fetch_updates_reports_an_unreadable_registry_as_unavailable(tmp_path: P
 def test_app_updates_reads_without_fetching(tmp_path: Path) -> None:
     bench_root = tmp_path / "benches" / "current"
     client = _client(bench_root)
-    app = Mock(is_cloned=True)
+    app = Mock(is_cloned=True, is_linked=False)
     app.config.name = "suite"
     app.config.branch = "develop"
     bench = Mock()
@@ -248,14 +248,15 @@ def test_app_updates_reads_without_fetching(tmp_path: Path) -> None:
     repo.fetch.assert_not_called()
 
 
-def test_app_update_checks_fetches_each_cloned_app(tmp_path: Path) -> None:
+def test_app_update_checks_fetches_each_cloned_app_except_linked_ones(tmp_path: Path) -> None:
     bench_root = tmp_path / "benches" / "current"
     client = _client(bench_root)
-    app = Mock(is_cloned=True)
+    app = Mock(is_cloned=True, is_linked=False)
     app.config.name = "suite"
     app.config.branch = "develop"
+    linked = Mock(is_cloned=True, is_linked=True)
     bench = Mock()
-    bench.apps.return_value = [app]
+    bench.apps.return_value = [app, linked]
     repo = Mock()
 
     with (
@@ -299,4 +300,32 @@ def test_switch_branch_rejects_a_bad_branch_and_an_unknown_app(tmp_path: Path) -
     unknown_app = client.post("/api/v1/apps/nope/actions/switch-branch", json={"branch": "develop"})
 
     assert bad_branch.status_code == 422
+    assert unknown_app.status_code == 404
+
+
+def test_follow_branch_saves_the_flag_and_queues_an_update_check(tmp_path: Path) -> None:
+    bench_root = tmp_path / "benches" / "current"
+    client = _client(bench_root)
+    _make_cloned_app(bench_root, "helpdesk")
+
+    with (
+        patch("pilot.core.app.App.set_follow_branch") as set_follow_branch,
+        patch("admin.backend.api.v1.apps.FetchAppUpdatesTask.queue", return_value="task-1"),
+        patch("admin.backend.api.v1.apps.accepted_task_response", return_value=("", 202)),
+    ):
+        response = client.post("/api/v1/apps/helpdesk/actions/follow-branch", json={"follow_branch": True})
+
+    assert response.status_code == 202
+    set_follow_branch.assert_called_once_with(True)
+
+
+def test_follow_branch_rejects_a_non_boolean_and_an_unknown_app(tmp_path: Path) -> None:
+    bench_root = tmp_path / "benches" / "current"
+    client = _client(bench_root)
+    _make_cloned_app(bench_root, "helpdesk")
+
+    not_boolean = client.post("/api/v1/apps/helpdesk/actions/follow-branch", json={"follow_branch": "yes"})
+    unknown_app = client.post("/api/v1/apps/nope/actions/follow-branch", json={"follow_branch": True})
+
+    assert not_boolean.status_code == 422
     assert unknown_app.status_code == 404

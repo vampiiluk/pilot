@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
+from pilot.core.site.login import origin
+
 if TYPE_CHECKING:
     from pilot.core.bench import Bench
 
@@ -12,6 +14,7 @@ class BenchProduction:
         self.bench = bench
 
     def restart_processes(self) -> None:
+        """Restart the production processes, if production is on."""
         if not self.bench.config.production.enabled:
             return
 
@@ -32,18 +35,20 @@ class BenchProduction:
         if not self.bench.config.production.enabled:
             return
 
-        from pilot.core.bench.settings import regenerate_nginx
+        from pilot.core.bench.settings import BenchSettings
         from pilot.managers.processes.base import ManagedProcessManager
         from pilot.managers.processes.local import ProcessManager
 
         manager = cast("ManagedProcessManager", ProcessManager.for_bench(self.bench))
+        # The configuration must build before the bench stops.
+        manager.check_config()
         on_progress("Stopping the running processes")
         manager.stop()
         # A failed step must not leave the sites down.
         try:
             on_progress("Rewriting the bench configuration")
             self.bench.write_common_site_config()
-            regenerate_nginx(self.bench)
+            BenchSettings(self.bench).regenerate_nginx()
             on_progress("Installing the new process set")
             manager.write_config()
             manager.install_config()
@@ -53,6 +58,7 @@ class BenchProduction:
             manager.start_workload()
 
     def remove_production(self, on_progress: Callable[[str], None]) -> None:
+        """Remove the process units, nginx config and admin domain, and turn production off."""
         production = self.bench.config.production
         if not production.enabled:
             on_progress(f"Bench {self.bench.config.name} is not deployed to production. Nothing to remove.")
@@ -64,21 +70,35 @@ class BenchProduction:
         self._report_removed_production(on_progress)
 
     def drop(self, on_progress: Callable[[str], None]) -> None:
+        """Remove production, then delete the bench directory; it must have no sites."""
         import shutil
 
         name = self.bench.config.name
         self.bench.ensure_no_sites()
+        if not self.bench.config.production.enabled:
+            self._ensure_dev_bench_stopped()
         self.remove_production(on_progress)
         self._release_admin_domain()
 
-        from pilot.managers.platform import unmount_legacy_bind_mount
+        from pilot.managers.platform import LegacyBindMount
 
-        unmount_legacy_bind_mount(self.bench.path)
+        LegacyBindMount(self.bench.path).remove()
         on_progress(f"Deleting {self.bench.path}...")
         shutil.rmtree(self.bench.path, ignore_errors=True)
         on_progress(f"\nBench '{name}' dropped.")
 
+    def _ensure_dev_bench_stopped(self) -> None:
+        """A running `pilot start` (or setup wizard) would outlive its deleted bench."""
+        from pilot.exceptions import BenchError
+        from pilot.managers.processes.local import ProcessManager
+
+        manager = ProcessManager(self.bench)
+        if manager.is_running() or manager.is_admin_running():
+            name = self.bench.config.name
+            raise BenchError(f"Bench '{name}' is running. Stop it with 'pilot -b {name} stop', then retry.")
+
     def setup_nginx(self, on_progress: Callable[[str], None]) -> None:
+        """Write, install and reload the nginx config."""
         from pilot.exceptions import ConfigError
         from pilot.managers.nginx import NginxManager
 
@@ -91,29 +111,41 @@ class BenchProduction:
         nginx_manager.install()
         self._install_waf()
         (self.bench.config_path / "nginx").mkdir(parents=True, exist_ok=True)
-        nginx_manager.generate_config(ssl_ready=True)
-        nginx_manager.install_config()
+        nginx_manager.publish_config(ssl_ready=True)
         nginx_manager.setup_sudoers()
         nginx_manager.enable_at_boot()
         self._report_site_urls(nginx_manager, on_progress)
 
-    def setup_letsencrypt(self) -> None:
+    def setup_letsencrypt(self, on_progress: Callable[[str], None] = lambda message: None) -> None:
+        """Issue the certificates and install the renewal timer."""
         from pilot.exceptions import ConfigError
-        from pilot.managers.letsencrypt import LetsEncryptManager
+        from pilot.managers.letsencrypt import (
+            LetsEncryptManager,
+            install_renewal_timer,
+            letsencrypt_email_required,
+        )
         from pilot.managers.nginx import NginxManager
 
+        if not letsencrypt_email_required(self.bench):
+            on_progress(
+                "No certificates to obtain: no site has a public domain and admin TLS is off. "
+                "To enable TLS, run 'pilot setup production --admin-domain <domain> --tls "
+                "--letsencrypt-email <email>'."
+            )
+            return
         if not self.bench.config.letsencrypt.email:
-            raise ConfigError("letsencrypt.email is not set. Run 'pilot setup production --letsencrypt-email <email>', or set letsencrypt.email in common_config.toml.")
+            raise ConfigError(
+                "letsencrypt.email is not set. Run 'pilot setup production --letsencrypt-email <email>', or set letsencrypt.email in common_config.toml."
+            )
         letsencrypt_manager = LetsEncryptManager(self.bench)
         nginx_manager = NginxManager(self.bench)
         letsencrypt_manager.install()
         letsencrypt_manager.setup_sudoers()
+        install_renewal_timer()
         letsencrypt_manager.ensure_webroot()
-        nginx_manager.generate_config(ssl_ready=True)
-        nginx_manager.reload()
+        nginx_manager.apply_config()
         letsencrypt_manager.obtain_all()
-        nginx_manager.generate_config(ssl_ready=True)
-        nginx_manager.reload()
+        nginx_manager.apply_config()
 
     def setup_production(
         self,
@@ -124,6 +156,7 @@ class BenchProduction:
         best_effort_tls: bool,
         on_progress: Callable[[str], None],
     ) -> None:
+        """Run the production setup."""
         from pilot.core.bench.setup import ProductionSetup
 
         ProductionSetup(
@@ -136,6 +169,7 @@ class BenchProduction:
         ).run(on_progress)
 
     def _remove_process_manager(self, process_manager: str) -> None:
+        """Remove the systemd units or the supervisor config."""
         if process_manager == "systemd":
             from pilot.managers.processes.systemd import SystemdProcessManager
 
@@ -146,6 +180,7 @@ class BenchProduction:
             SupervisorProcessManager(self.bench).shutdown()
 
     def _remove_nginx(self, on_progress: Callable[[str], None]) -> None:
+        """Remove the nginx config; report a failure without raising."""
         from pilot.managers.nginx import NginxManager
 
         try:
@@ -154,6 +189,7 @@ class BenchProduction:
             on_progress(f"  (nginx cleanup skipped: {exc})")
 
     def _persist_production_disabled(self) -> None:
+        """Save production as disabled in bench.toml."""
         from pilot.config import BenchConfig
 
         with BenchConfig.open(self.bench.path, mode="raw") as data:
@@ -163,8 +199,7 @@ class BenchProduction:
             production.pop("nginx", None)
 
     def _report_removed_production(self, on_progress: Callable[[str], None]) -> None:
-        from pilot.utils import admin_url
-
+        """Mark production off in memory and report it."""
         name = self.bench.config.name
         self.bench.config.production.enabled = False
         self.bench.config.production.process_manager = ""
@@ -172,9 +207,10 @@ class BenchProduction:
         on_progress("\nRun it locally with:")
         on_progress(f"  pilot -b {name} start")
         on_progress("\nDevelopment admin:")
-        on_progress(f"  {admin_url(self.bench.config)}")
+        on_progress(f"  {self.bench.config.admin_url}")
 
     def _release_admin_domain(self) -> None:
+        """Release the admin domain route."""
         from pilot.core.adapters.domain_provider import DomainRouteProvider
 
         domain = self.bench.config.admin.domain
@@ -182,9 +218,10 @@ class BenchProduction:
             DomainRouteProvider(self.bench).release(domain)
 
     def _install_waf(self) -> None:
-        from pilot.managers.platform import is_linux
+        """Install the WAF on Linux."""
+        from pilot.managers.platform import HostPlatform
 
-        if not is_linux():
+        if not HostPlatform().is_linux:
             return
         import sys
 
@@ -200,14 +237,13 @@ class BenchProduction:
             )
 
     def _report_site_urls(self, nginx_manager, on_progress: Callable[[str], None]) -> None:
+        """Report each site's URL, with https when it has a certificate."""
         tls = self.bench.config.admin.tls
         for site in self.bench.sites():
             if tls and site.config.ssl and nginx_manager.has_cert(site.config):
                 on_progress(f"  https://{site.config.name}")
             else:
-                http_port = self.bench.config.nginx.http_port
-                port_suffix = "" if http_port == 80 else f":{http_port}"
-                on_progress(f"  http://{site.config.name}{port_suffix}")
+                on_progress(f"  {origin('http', site.config.name, self.bench.config.nginx.http_port)}")
         domain = self.bench.config.admin.domain
         if domain:
             scheme = "https" if tls and nginx_manager.has_admin_cert else "http"

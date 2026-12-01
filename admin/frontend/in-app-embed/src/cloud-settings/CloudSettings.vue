@@ -1,34 +1,15 @@
 <script setup lang="ts">
 import { translate } from './translation'
-import {
-  Badge,
-  Button,
-  Select,
-  SettingsContent,
-  SettingsDialog,
-  SettingsNavGroup,
-  SettingsNavItem,
-  SettingsPanel,
-  SettingsSidebar,
-  ToastProvider,
-  providePortalTarget,
-} from 'frappe-ui'
-import { ConfigProvider } from 'reka-ui'
-import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { Button, SettingsDialog, providePortalTarget } from 'frappe-ui'
+import { ConfigProvider, TabsRoot } from 'reka-ui'
+import { computed, defineAsyncComponent, provide, ref, watch } from 'vue'
 import type { CloudContext, CloudSettingsOptions } from '@frappe/cloud-sdk'
 
-import FrappeCloudLogo from './components/FrappeCloudLogo.vue'
-import AdvancedPanel from './panels/AdvancedPanel.vue'
-import AnalyticsPanel from './panels/AnalyticsPanel.vue'
-import BackupsPanel from './panels/BackupsPanel.vue'
-import BillingPanel from './panels/BillingPanel.vue'
-import DomainsPanel from './panels/DomainsPanel.vue'
-import MaintenancePanel from './panels/MaintenancePanel.vue'
-import MarketplacePanel from './panels/MarketplacePanel.vue'
-import SiteConfigPanel from './panels/SiteConfigPanel.vue'
-import UsagePanel from './panels/UsagePanel.vue'
+import CloudSettingsBody from './components/CloudSettingsBody.vue'
+import PanelFallback from './components/PanelFallback.vue'
 import { createStore } from './store'
 import TailwindStyles from './TailwindStyles.vue'
+import { usePageDark } from './theme'
 
 interface Props {
   context?: CloudContext
@@ -43,6 +24,26 @@ const props = withDefaults(defineProps<Props>(), {
 const emit = defineEmits(['close'])
 const __ = props.options.translate ?? translate
 provide('cloudSettingsTranslate', __)
+
+// Each panel loads when it is first shown, so opening the dialog fetches only the active panel.
+const lazyPanel = (loader: Parameters<typeof defineAsyncComponent>[0]) =>
+  defineAsyncComponent({
+    loader,
+    loadingComponent: PanelFallback,
+    errorComponent: PanelFallback,
+    delay: 150,
+    onError: (_error, retry, fail, attempts) => (attempts < 3 ? retry() : fail()),
+  })
+
+const BillingPanel = lazyPanel(() => import('./panels/BillingPanel.vue'))
+const MarketplacePanel = lazyPanel(() => import('./panels/MarketplacePanel.vue'))
+const AnalyticsPanel = lazyPanel(() => import('./panels/AnalyticsPanel.vue'))
+const DomainsPanel = lazyPanel(() => import('./panels/DomainsPanel.vue'))
+const BackupsPanel = lazyPanel(() => import('./panels/BackupsPanel.vue'))
+const UsagePanel = lazyPanel(() => import('./panels/UsagePanel.vue'))
+const SiteConfigPanel = lazyPanel(() => import('./panels/SiteConfigPanel.vue'))
+const MaintenancePanel = lazyPanel(() => import('./panels/MaintenancePanel.vue'))
+const AdvancedPanel = lazyPanel(() => import('./panels/AdvancedPanel.vue'))
 
 const GROUPS = [
   {
@@ -100,29 +101,64 @@ const GROUPS = [
   },
 ]
 
+const store = ref(createStore(props.context, __))
+if (props.open) store.value.loadBilling()
+
+// The site config editor reaches past the site, and a backup restores on another site,
+// so a free trial gets neither.
+const TRIAL_HIDDEN_TABS = new Set(['site-config', 'backups'])
+// These panels only show Central's data and links, so a server without Central drops them.
+const CENTRAL_TABS = new Set(['billing', 'advanced'])
+
 // An omitted or empty selection shows every panel. Unknown names are ignored.
 const visibleGroups = computed(() => {
   const allowed = new Set<string>(props.options.panels || [])
-  if (!allowed.size) return GROUPS
-  const groups = GROUPS.map((group) => ({
-    ...group,
-    tabs: group.tabs.filter((item) => allowed.has(item.value)),
-  })).filter((group) => group.tabs.length)
+  const isShown = (value: string) =>
+    (!allowed.size || allowed.has(value)) &&
+    !(store.value.isOnTrial() && TRIAL_HIDDEN_TABS.has(value)) &&
+    !(store.value.state.isNotConnectedToCentral && CENTRAL_TABS.has(value))
 
-  return groups
+  return GROUPS.map((group) => ({
+    ...group,
+    tabs: group.tabs.filter((item) => isShown(item.value)),
+  })).filter((group) => group.tabs.length)
 })
 const visibleTabs = computed(() => visibleGroups.value.flatMap((group) => group.tabs))
+const inline = computed(() => !!props.options.target)
 const getFirstTab = () =>
   visibleTabs.value.find((item) => item.value === props.options.tab)?.value || visibleTabs.value[0]?.value
 
 const overlays = ref<HTMLElement>()
 
+const isPanelShown = (value: string) => visibleTabs.value.some((item) => item.value === value)
+provide('cloudSettingsPanels', {
+  isShown: isPanelShown,
+  open: (value: string) => {
+    if (isPanelShown(value)) tab.value = value
+  },
+})
+provide('hostApp', props.options.app || '')
+
 provide('overlayTarget', overlays)
 providePortalTarget(overlays)
 
+// The document sees a click inside this shadow root as a click on its host, so the dialog
+// takes a click in a portaled popover, such as a Combobox list, as one outside it and closes.
+const keepPopoverPointerInside = (event: PointerEvent) => {
+  const target = event.composedPath()[0]
+  const layer = target instanceof Element ? target.closest('[data-dismissable-layer]') : null
+  if (layer && layer.getAttribute('role') !== 'dialog') event.stopPropagation()
+}
+
+// Reka's combobox looks up its list with `document`, which cannot see into this shadow root, so focus
+// moving to a pressed option reads as leaving the list and closes it before the click selects.
+const keepFocusOffPressedOption = (event: MouseEvent) => {
+  const target = event.composedPath()[0]
+  if (target instanceof Element && target.closest('[role="listbox"] [role="option"]')) event.preventDefault()
+}
+
 const isOpen = ref(props.open)
 const tab = ref(getFirstTab())
-const store = ref(createStore(props.context, __))
 
 watch(
   () => props.open,
@@ -130,6 +166,7 @@ watch(
     if (open) {
       store.value = createStore(props.context, __)
       tab.value = getFirstTab()
+      store.value.loadBilling()
     }
 
     isOpen.value = open
@@ -138,107 +175,52 @@ watch(
 
 watch(isOpen, (open) => !open && emit('close'))
 
-// Desk sets `data-theme="dark"`. Tailwind apps, such as Raven, set the `dark` class.
-const isPageDark = () =>
-  document.documentElement.dataset.theme === 'dark' ||
-  document.documentElement.classList.contains('dark')
-
-const pageDark = ref(isPageDark())
-const isDark = computed(() => props.options.theme === 'dark' || (props.options.theme !== 'light' && pageDark.value))
-let themeWatcher: MutationObserver | undefined
-
-onMounted(() => {
-  themeWatcher = new MutationObserver(() => {
-    pageDark.value = isPageDark()
-  })
-
-  themeWatcher.observe(document.documentElement, {
-    attributeFilter: ['data-theme', 'class'],
-  })
+// A panel that the trial hides may be the one asked for, so fall back to the first one shown.
+watch(visibleTabs, (tabs) => {
+  if (!tabs.some((item) => item.value === tab.value)) tab.value = getFirstTab()
 })
 
-onBeforeUnmount(() => themeWatcher?.disconnect())
-
-const updateCount = computed(() => store.value.state.marketplace?.update_count || 0)
+const pageDark = usePageDark()
+const isDark = computed(() => props.options.theme === 'dark' || (props.options.theme !== 'light' && pageDark.value))
 </script>
 
 <template>
-  <div class="cloud-settings-root" :data-theme="isDark ? 'dark' : 'light'">
+  <div class="cloud-settings-root" :class="inline && 'h-full'" :data-theme="isDark ? 'dark' : 'light'">
     <ConfigProvider :teleport-to="overlays">
-      <div ref="overlays">
-        <ToastProvider />
-      </div>
-      <SettingsDialog
-        v-if="overlays"
-        v-model:open="isOpen"
-        v-model:tab="tab"
-        size="5xl"
-        :keyboard-shortcut="false"
-        :unmount-on-hide="true"
-      >
-        <template #title>{{ __("Cloud Settings") }}</template>
+      <div ref="overlays" @pointerdown="keepPopoverPointerInside" @mousedown="keepFocusOffPressedOption" />
+      <template v-if="overlays">
+        <TabsRoot
+          v-if="inline"
+          v-model="tab"
+          orientation="vertical"
+          activation-mode="manual"
+          unmount-on-hide
+          class="flex h-full min-h-0 flex-col overflow-hidden sm:flex-row"
+        >
+          <CloudSettingsBody v-model:tab="tab" :store="store" :groups="visibleGroups" inline />
+        </TabsRoot>
 
-        <Button
-          class="absolute right-3 top-3 z-20"
-          variant="ghost"
-          icon="lucide-x"
-          :aria-label="__('Close Cloud Settings')"
-          @click="emit('close')"
-        />
+        <SettingsDialog
+          v-else
+          v-model:open="isOpen"
+          v-model:tab="tab"
+          size="5xl"
+          :keyboard-shortcut="false"
+          :unmount-on-hide="true"
+        >
+          <template #title>{{ __("Cloud Settings") }}</template>
 
-        <div class="shrink-0 border-b border-outline-gray-1 bg-surface-sidebar px-4 pb-4 pt-3 sm:hidden">
-          <p class="mb-3 pr-8 text-base-semibold text-ink-gray-8">{{ __('Cloud Settings') }}</p>
-          <Select
-            v-model="tab"
-            :label="__('Panel')"
-            :options="visibleTabs.map((item) => ({ label: item.label, value: item.value }))"
+          <Button
+            class="cloud-settings-close absolute right-3 top-3 z-20 max-sm:size-10"
+            variant="ghost"
+            icon="lucide-x"
+            :aria-label="__('Close Cloud Settings')"
+            @click="emit('close')"
           />
-        </div>
 
-        <SettingsSidebar class="cloud-settings-sidebar hidden !border-0 sm:flex">
-          <SettingsNavGroup>
-            <span class="mb-1 flex h-7 items-center px-2 text-base text-ink-gray-7">
-              <FrappeCloudLogo class="mr-2 size-4 rounded-2" />
-              {{ __("Cloud Settings") }}
-            </span>
-
-            <template v-for="(group, index) in visibleGroups" :key="index">
-              <span
-                v-if="group.label"
-                class="mt-1.5 flex h-7 items-center px-2 text-sm-medium text-ink-gray-5"
-              >
-                {{ group.label }}
-              </span>
-
-              <SettingsNavItem
-                v-for="(item, position) in group.tabs"
-                :key="item.value"
-                :class="index && !group.label && !position && 'mt-1.5'"
-                :value="item.value"
-              >
-                <template #prefix>
-                  <span :class="[item.icon, 'size-4 shrink-0 text-ink-gray-6']" />
-                </template>
-                {{ item.label }}
-
-                <template #suffix>
-                  <Badge
-                    v-if="item.value === 'marketplace' && updateCount"
-                    theme="gray"
-                    :label="String(updateCount)"
-                  />
-                </template>
-              </SettingsNavItem>
-            </template>
-          </SettingsNavGroup>
-        </SettingsSidebar>
-
-        <SettingsContent class="min-w-0 bg-surface-base">
-          <SettingsPanel v-for="item in visibleTabs" :key="item.value" :value="item.value" class="min-w-0">
-            <component :is="item.component" :store="store" :active="tab === item.value" />
-          </SettingsPanel>
-        </SettingsContent>
-      </SettingsDialog>
+          <CloudSettingsBody v-model:tab="tab" :store="store" :groups="visibleGroups" />
+        </SettingsDialog>
+      </template>
 
       <TailwindStyles />
     </ConfigProvider>

@@ -25,12 +25,14 @@ const DB_TYPE_OPTIONS = [
   { label: 'PostgreSQL', value: 'postgres' },
 ]
 const STEP_TITLES: Record<string, string> = {
+  country: 'Country',
   database: 'Database',
   customize: 'Customize your bench',
   running: 'Setting up your bench',
   done: 'Setup complete',
 }
 const STEP_SUBTITLES: Record<string, string> = {
+  country: 'Choose the country for this bench',
   database: 'Choose and configure your database',
 }
 
@@ -49,6 +51,8 @@ export const useSetup = () => {
   const postgresPasswordConfigured = ref(false)
   const mariadbLocalAvailable = ref(false)
   const postgresLocalAvailable = ref(false)
+  const mariadbDefaultPort = ref('')
+  const postgresDefaultPort = ref('')
 
   const terminal = useTemplateRef<TerminalHandle>('terminal')
   const setupTaskId = ref('')
@@ -62,6 +66,9 @@ export const useSetup = () => {
   const dbPassword = ref('')
   const appRepo = ref('https://github.com/frappe/frappe')
   const appBranch = ref('develop')
+  const country = ref('India')
+  const countries = ref<string[]>([])
+  const countryOptions = computed(() => countries.value.map((name) => ({ label: name, value: name })))
   const validatingFramework = ref(false)
   const resolvedFramework = ref<{ repo: string; branch: string } | null>(null)
 
@@ -92,7 +99,9 @@ export const useSetup = () => {
   )
 
   const rootUserPlaceholder = computed(() => (dbType.value === 'mariadb' ? 'root' : 'postgres'))
-  const dbPortPlaceholder = computed(() => (dbType.value === 'mariadb' ? '3306' : '5432'))
+  const dbPortPlaceholder = computed(() =>
+    dbType.value === 'mariadb' ? mariadbDefaultPort.value : postgresDefaultPort.value,
+  )
   const resolvedDbUser = computed(() => dbUser.value || rootUserPlaceholder.value)
 
   const branchOptions = computed(() =>
@@ -108,7 +117,7 @@ export const useSetup = () => {
   })
 
   // Steps
-  const stepSequence = computed(() => ['database', 'customize'])
+  const stepSequence = computed(() => ['country', 'database', 'customize'])
   const stepNumber = computed(() => stepSequence.value.indexOf(currentStep.value) + 1)
   const isConfiguring = computed(() => stepNumber.value > 0)
   const isInstalling = computed(() => currentStep.value === 'running')
@@ -142,30 +151,34 @@ export const useSetup = () => {
 
       mariadbLocalAvailable.value = config.mariadb_local_available === true
       postgresLocalAvailable.value = config.postgres_local_available === true
+      mariadbDefaultPort.value = String(config.mariadb_port)
+      postgresDefaultPort.value = String(config.postgres_port)
 
       if (config.db_type) dbType.value = config.db_type
       if (config.app_repo) appRepo.value = config.app_repo
       if (config.app_branch) appBranch.value = config.app_branch
+      countries.value = config.countries || []
+      country.value = config.country || config.server_country || 'India'
       if (config.db_type === 'postgres') {
         if (config.postgres_admin_user) dbUser.value = config.postgres_admin_user
         if (config.postgres_existing) {
           dbMode.value = 'external'
           dbHost.value = config.postgres_host || '127.0.0.1'
-          dbPort.value = config.postgres_port ? String(config.postgres_port) : '5432'
+          dbPort.value = postgresDefaultPort.value
         }
       } else {
         if (config.mariadb_admin_user) dbUser.value = config.mariadb_admin_user
         if (config.mariadb_existing) {
           dbMode.value = 'external'
           dbHost.value = config.mariadb_host || '127.0.0.1'
-          dbPort.value = config.mariadb_port ? String(config.mariadb_port) : '3306'
+          dbPort.value = mariadbDefaultPort.value
         }
       }
 
       if (config.running_setup_task_id) startStream(config.running_setup_task_id)
-      else currentStep.value = 'database'
+      else currentStep.value = 'country'
     } catch {
-      if (currentStep.value === 'loading') currentStep.value = 'database'
+      if (currentStep.value === 'loading') currentStep.value = 'country'
     }
     loadBranches()
   }
@@ -259,6 +272,8 @@ export const useSetup = () => {
     if (selectedRepo && selectedBranch) validateFramework(selectedRepo, selectedBranch)
   })
 
+  const validateCountryStep = async () => (country.value ? null : 'Choose a country')
+
   const validateDatabaseStep = async () => {
     if (dbMode.value !== 'external') return null
     const databaseName = dbType.value === 'postgres' ? 'PostgreSQL' : 'MariaDB'
@@ -274,7 +289,7 @@ export const useSetup = () => {
         admin_user: resolvedDbUser.value,
         existing: true,
         host: dbHost.value,
-        port: Number(dbPort.value) || Number(dbPortPlaceholder.value),
+        port: Number(dbPort.value) || Number(dbPortPlaceholder.value) || undefined,
       })
       if (hasApiError(result)) {
         return apiErrorMessage(result, `Could not validate the ${databaseName} configuration.`)
@@ -297,6 +312,7 @@ export const useSetup = () => {
   // Navigation
   const goToNextStep = async () => {
     const validators: Record<string, () => Promise<string | null>> = {
+      country: validateCountryStep,
       database: validateDatabaseStep,
     }
     const message = await validators[currentStep.value]?.()
@@ -324,6 +340,7 @@ export const useSetup = () => {
       db_type: dbType.value,
       app_repo: appRepo.value.trim(),
       app_branch: appBranch.value.trim(),
+      country: country.value,
     }
     if (dbMode.value === 'existing_local') {
       return { ...base, db_mode: 'existing_local' }
@@ -424,6 +441,8 @@ export const useSetup = () => {
     dbPortPlaceholder,
     appRepo,
     appBranch,
+    country,
+    countryOptions,
     rootUserPlaceholder,
     dbTypeOptions: DB_TYPE_OPTIONS,
     branchOptions,

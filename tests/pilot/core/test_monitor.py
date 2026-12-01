@@ -1,6 +1,6 @@
 import json
 import urllib.error
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
@@ -9,8 +9,10 @@ import psutil
 import pytest
 
 from pilot.config import BenchConfig, MariaDBConfig, RedisConfig, WorkerConfig
-from pilot.core.alerts import ALERT_SUSTAINED_SECONDS, ALERT_TIMEOUT_SECONDS, notify, send_alert
+from pilot.config.webhook import WebhookEndpoint
 from pilot.core.bench import Bench
+from pilot.core.notification.notifier import Notifier
+from pilot.core.notification.webhooks import WEBHOOK_TIMEOUT_SECONDS, WebhookDelivery, send_webhook
 from pilot.core.server.monitoring import Monitor, MonitorConfigurator
 from pilot.core.server.monitoring_proc import CPU_STAT_FIELDS
 
@@ -20,7 +22,7 @@ def _confine_monitor_logs_to_tmp_path(monkeypatch: pytest.MonkeyPatch, tmp_path:
     """log_path/system_log_path/etc. are computed from cli_root() with no
     override left - pin it to tmp_path so tests never touch the real host's
     system/logs/ directory."""
-    monkeypatch.setattr("pilot.utils.cli_root", lambda: tmp_path)
+    monkeypatch.setattr("pilot.core.server.Server.root", tmp_path)
 
 
 def _make_bench(path: Path, name: str = "my-bench") -> Bench:
@@ -301,25 +303,27 @@ def test_collect_application_metrics_marks_a_vanished_process_missing(tmp_path: 
 
 def _alerting_monitor(tmp_path: Path, **limits: int) -> Monitor:
     bench = _make_bench(tmp_path / "my-bench")
-    for name, value in limits.items():
+    for name, value in {"cpu_usage_limit": 0, "memory_usage_limit": 0, "disk_space_limit": 0, **limits}.items():
         setattr(bench.config.resource_limits, name, value)
     monitor = _make_monitor(bench)
     # MonitorConfigurator.setup() makes this directory on a real host, and it
     # is patched out here.
     monitor.alerts_path.parent.mkdir(parents=True, exist_ok=True)
-    bench.config.resource_limits.webhook_endpoints = {"https://alerts.example.com": "tok"}
+    bench.config.webhook_endpoints = [WebhookEndpoint("https://alerts.example.com", "tok")]
     return monitor
 
 
 @contextmanager
 def _captured_alerts():
     """Collect what reaches the webhook sink. Central is not enrolled on a bare
-    test config, so notify() falls through to the webhooks alone."""
+    test config, so Notifier.send() falls through to the webhooks alone."""
     payloads: list[dict] = []
-    with patch(
-        "pilot.core.alerts.send_alert",
-        lambda endpoint, token, payload: payloads.append(payload),
-    ):
+
+    def capture(endpoint, body):
+        payloads.append(body)
+        return WebhookDelivery(200, "")
+
+    with patch("pilot.core.notification.webhooks.send_webhook", capture):
         yield payloads
 
 
@@ -398,35 +402,89 @@ def test_a_recovered_limit_starts_its_window_over(tmp_path: Path) -> None:
     assert payloads == [], "the second breach has to sustain on its own before alerting"
 
 
-def test_a_corrupt_alerts_file_does_not_stop_the_tick(tmp_path: Path) -> None:
+def test_usage_back_under_the_limit_after_an_alert_sends_a_recovery(tmp_path: Path) -> None:
+    monitor = _alerting_monitor(tmp_path, cpu_usage_limit=80)
+    monitor.send_alert_if_required(_system_record(cpu=95.0))
+    _age_alerts(monitor)
+
+    with _captured_alerts() as payloads:
+        monitor.send_alert_if_required(_system_record(cpu=95.0))
+        monitor.send_alert_if_required(_system_record(cpu=10.0))
+        assert len(payloads) == 1, "usage must stay under the limit for the window to resolve"
+        _age_alerts(monitor)
+        monitor.send_alert_if_required(_system_record(cpu=10.0))
+
+    assert [payload["event"] for payload in payloads] == ["resource_limit_breached", "resource_limit_recovered"]
+    assert payloads[1]["context"]["recovered_limits"] == ["cpu_usage_limit"]
+    assert payloads[1]["severity"] == "Info"
+
+
+def test_a_retried_alert_repeats_the_readings_it_fired_on(tmp_path: Path) -> None:
+    monitor = _alerting_monitor(tmp_path, cpu_usage_limit=80)
+    monitor.send_alert_if_required(_system_record(cpu=95.0))
+    _age_alerts(monitor)
+
+    def refuse(endpoint, body):
+        raise urllib.error.URLError("connection refused")
+
+    with patch("pilot.core.notification.webhooks.send_webhook", refuse):
+        monitor.send_alert_if_required(_system_record(cpu=95.0))
+    with _captured_alerts() as payloads:
+        monitor.send_alert_if_required(_system_record(cpu=10.0))
+
+    assert payloads[0]["message"] == "my-bench: cpu_usage_limit at 95.0%"
+
+
+def test_a_limit_turned_off_during_an_alert_sends_no_recovery(tmp_path: Path) -> None:
+    monitor = _alerting_monitor(tmp_path, cpu_usage_limit=80)
+    monitor.send_alert_if_required(_system_record(cpu=95.0))
+    _age_alerts(monitor)
+    with _captured_alerts():
+        monitor.send_alert_if_required(_system_record(cpu=95.0))
+    monitor.bench.config.resource_limits.cpu_usage_limit = 0
+
+    with _captured_alerts() as payloads:
+        monitor.send_alert_if_required(_system_record(cpu=95.0))
+
+    assert payloads == []
+
+
+def test_a_corrupt_alerts_file_is_logged_and_does_not_stop_the_tick(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     monitor = _alerting_monitor(tmp_path, cpu_usage_limit=80)
     monitor.alerts_path.write_text("not json")
 
     with _captured_alerts():
         monitor.send_alert_if_required(_system_record(cpu=95.0))
 
+    assert "is damaged" in caplog.text
+
     assert list(json.loads(monitor.alerts_path.read_text())) == ["cpu_usage_limit"]
 
 
 def _age_alerts(monitor: Monitor) -> None:
-    """Push every recorded breach back past the sustain window."""
+    """Push every alert past its window, whether it waits to fire or to resolve."""
     state = json.loads(monitor.alerts_path.read_text())
     for entry in state.values():
-        entry["since"] -= ALERT_SUSTAINED_SECONDS + 1
+        for field in ("since", "clear_since"):
+            if field in entry:
+                entry[field] -= monitor.alert_window_seconds + 1
     monitor.alerts_path.write_text(json.dumps(state))
 
 
 def test_alert_body_matches_centrals_event_schema(tmp_path: Path) -> None:
-    """Every sink gets the same event/message/context body. CentralClient maps
-    ``event`` to Central's ``event_type`` on the wire."""
+    """Central gets event, message and context; the feed and webhooks also use the title,
+    category, severity and dashboard route."""
     bench = _make_bench(tmp_path / "my-bench")
     bench.config.resource_limits.cpu_usage_limit = 80
     monitor = _make_monitor(bench)
 
-    payload = monitor._alert_payload(["cpu_usage_limit"], _system_record(cpu=95.0))
+    payload = monitor._alert_payload(list(monitor.get_breaches(_system_record(cpu=95.0)).values()))
 
-    assert set(payload) == {"event", "message", "context"}
+    assert set(payload) == {"event", "title", "category", "severity", "action_route", "message", "context"}
     assert payload["event"] == "resource_limit_breached"
+    assert (payload["title"], payload["category"], payload["severity"]) == ("Resource limit breached", "Server", "Warning")
     assert payload["message"] == "my-bench: cpu_usage_limit at 95.0%"
     assert payload["context"]["breached_limits"] == [
         {"limit": "cpu_usage_limit", "threshold": 80, "reading": 95.0}
@@ -435,45 +493,78 @@ def test_alert_body_matches_centrals_event_schema(tmp_path: Path) -> None:
     json.dumps(payload)
 
 
-def test_send_alert_posts_json_with_a_bearer_token() -> None:
+def test_send_webhook_posts_github_style_json_with_a_signature() -> None:
+    import hashlib
+    import hmac
+
+    captured = {}
+
+    class Response:
+        status = 202
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            return b"accepted"
+
+    def fake_urlopen(request, timeout=None):
+        captured["request"] = request
+        captured["timeout"] = timeout
+        return Response()
+
+    body = {"event": "site_down", "delivery": "abc", "context": {}}
+    with patch("urllib.request.urlopen", fake_urlopen):
+        delivery = send_webhook(WebhookEndpoint("https://alerts.example.com/pilot", "tok-123"), body)
+
+    request = captured["request"]
+    signature = hmac.new(b"tok-123", request.data, hashlib.sha256).hexdigest()
+    assert delivery == WebhookDelivery(202, "accepted")
+    assert request.get_method() == "POST", "urllib sends the verb verbatim, so it has to be upper case"
+    assert json.loads(request.data) == body
+    assert request.get_header("Authorization") == "Bearer tok-123"
+    assert request.get_header("X-pilot-signature-256") == f"sha256={signature}"
+    assert request.get_header("X-pilot-event") == "site_down"
+    assert request.get_header("X-pilot-delivery") == "abc"
+    assert captured["timeout"] == WEBHOOK_TIMEOUT_SECONDS
+
+
+def test_send_webhook_without_a_token_sends_no_auth() -> None:
     captured = {}
 
     def fake_urlopen(request, timeout=None):
-        captured["url"] = request.full_url
-        captured["method"] = request.get_method()
-        captured["body"] = json.loads(request.data.decode())
-        captured["auth"] = request.get_header("Authorization")
-        captured["type"] = request.get_header("Content-type")
-        captured["timeout"] = timeout
-        return nullcontext()
+        captured["request"] = request
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
 
     with patch("urllib.request.urlopen", fake_urlopen):
-        send_alert("https://alerts.example.com/pilot", "tok-123", {"event": "x", "context": {}})
+        delivery = send_webhook(
+            WebhookEndpoint("https://alerts.example.com"), {"event": "x", "delivery": "d"}
+        )
 
-    assert captured["url"] == "https://alerts.example.com/pilot"
-    assert captured["method"] == "POST", "urllib sends the verb verbatim, so it has to be upper case"
-    assert captured["body"] == {"event": "x", "context": {}}
-    assert captured["auth"] == "Bearer tok-123"
-    assert captured["type"] == "application/json"
-    assert captured["timeout"] == ALERT_TIMEOUT_SECONDS
+    assert captured["request"].get_header("Authorization") is None
+    assert delivery.status == 404 and not delivery.is_success
 
 
 def test_alert_reaches_every_webhook_even_when_one_is_down(tmp_path: Path) -> None:
     bench = _make_bench(tmp_path / "my-bench")
     bench.config.resource_limits.cpu_usage_limit = 80
-    bench.config.resource_limits.webhook_endpoints = {
-        "https://down.example.com": "tok-a",
-        "https://up.example.com": "tok-b",
-    }
+    bench.config.webhook_endpoints = [
+        WebhookEndpoint("https://down.example.com", "tok-a"),
+        WebhookEndpoint("https://up.example.com", "tok-b"),
+    ]
     reached = []
 
-    def fake_send(endpoint, token, payload):
-        if endpoint == "https://down.example.com":
+    def fake_send(endpoint, body):
+        if endpoint.url == "https://down.example.com":
             raise urllib.error.URLError("connection refused")
-        reached.append(endpoint)
+        reached.append(endpoint.url)
+        return WebhookDelivery(200, "")
 
-    with patch("pilot.core.alerts.send_alert", fake_send):
-        delivered = notify(bench, {"event": "x", "message": "m", "context": {}})
+    with patch("pilot.core.notification.webhooks.send_webhook", fake_send):
+        delivered = Notifier(bench).send({"event": "x", "message": "m", "context": {}})
 
     assert reached == ["https://up.example.com"]
     assert delivered is True, "one sink answering is a delivered alert"
@@ -483,13 +574,13 @@ def test_an_alert_no_sink_accepted_is_not_delivered(tmp_path: Path) -> None:
     """The caller marks the condition notified off this, so a round where
     everything was down must not count."""
     bench = _make_bench(tmp_path / "my-bench")
-    bench.config.resource_limits.webhook_endpoints = {"https://down.example.com": "tok"}
+    bench.config.webhook_endpoints = [WebhookEndpoint("https://down.example.com", "tok")]
 
-    def refuse(endpoint, token, payload):
+    def refuse(endpoint, body):
         raise urllib.error.URLError("connection refused")
 
-    with patch("pilot.core.alerts.send_alert", refuse):
-        delivered = notify(bench, {"event": "x", "message": "m", "context": {}})
+    with patch("pilot.core.notification.webhooks.send_webhook", refuse):
+        delivered = Notifier(bench).send({"event": "x", "message": "m", "context": {}})
 
     assert delivered is False
 
@@ -499,10 +590,10 @@ def test_an_undelivered_alert_is_recorded_locally_once(tmp_path: Path) -> None:
     repeats every tick. The bench's own feed must not grow a row per tick with it."""
     monitor = _alerting_monitor(tmp_path, cpu_usage_limit=80)
 
-    def refuse(endpoint, token, payload):
+    def refuse(endpoint, body):
         raise urllib.error.URLError("connection refused")
 
-    with patch("pilot.core.alerts.send_alert", refuse):
+    with patch("pilot.core.notification.webhooks.send_webhook", refuse):
         monitor.send_alert_if_required(_system_record(cpu=95.0))
         _age_alerts(monitor)
         for _ in range(5):
@@ -513,8 +604,7 @@ def test_an_undelivered_alert_is_recorded_locally_once(tmp_path: Path) -> None:
 
 
 def test_a_breach_that_recovers_and_returns_is_recorded_again(tmp_path: Path) -> None:
-    """`recorded` lives with the condition, so a cleared limit that breaks a
-    second time is a new incident and earns a new row."""
+    """A resolved limit that breaks a second time is a new incident and earns new rows."""
     monitor = _alerting_monitor(tmp_path, cpu_usage_limit=80)
 
     with _captured_alerts():
@@ -523,12 +613,18 @@ def test_a_breach_that_recovers_and_returns_is_recorded_again(tmp_path: Path) ->
         monitor.send_alert_if_required(_system_record(cpu=95.0))
 
         monitor.send_alert_if_required(_system_record(cpu=10.0))
+        _age_alerts(monitor)
+        monitor.send_alert_if_required(_system_record(cpu=10.0))
 
         monitor.send_alert_if_required(_system_record(cpu=95.0))
         _age_alerts(monitor)
         monitor.send_alert_if_required(_system_record(cpu=95.0))
 
-    assert len(monitor.bench.notifications.list(10)) == 2
+    assert [item.title for item in monitor.bench.notifications.list(10)] == [
+        "Resource limit breached",
+        "Resource use back under the limit",
+        "Resource limit breached",
+    ]
 
 
 def test_a_local_record_that_failed_is_retried_on_the_next_tick(tmp_path: Path) -> None:
@@ -538,10 +634,10 @@ def test_a_local_record_that_failed_is_retried_on_the_next_tick(tmp_path: Path) 
 
     monitor = _alerting_monitor(tmp_path, cpu_usage_limit=80)
 
-    def refuse(endpoint, token, payload):
+    def refuse(endpoint, body):
         raise urllib.error.URLError("connection refused")
 
-    with patch("pilot.core.alerts.send_alert", refuse):
+    with patch("pilot.core.notification.webhooks.send_webhook", refuse):
         monitor.send_alert_if_required(_system_record(cpu=95.0))
         _age_alerts(monitor)
 
@@ -556,8 +652,7 @@ def test_a_local_record_that_failed_is_retried_on_the_next_tick(tmp_path: Path) 
 
 
 def test_a_delivered_alert_whose_local_write_failed_is_still_recorded(tmp_path: Path) -> None:
-    """Delivery retires the condition from `due` for good. The bench's own record
-    is tracked apart from that, so a failed write is still retried afterwards."""
+    """Delivery and the bench's own record are tracked apart, so a failed write is still retried."""
     from pilot.core.notification import NotificationStore
 
     monitor = _alerting_monitor(tmp_path, cpu_usage_limit=80)
@@ -570,8 +665,88 @@ def test_a_delivered_alert_whose_local_write_failed_is_still_recorded(tmp_path: 
             monitor.send_alert_if_required(_system_record(cpu=95.0))
 
         assert monitor.bench.notifications.list(10) == []
-        assert json.loads(monitor.alerts_path.read_text())["cpu_usage_limit"]["notified"] is True
+        assert json.loads(monitor.alerts_path.read_text())["cpu_usage_limit"]["sent"] is True
 
         monitor.send_alert_if_required(_system_record(cpu=95.0))
 
     assert [item.title for item in monitor.bench.notifications.list(10)] == ["Resource limit breached"]
+
+
+def test_run_every_keeps_running_after_a_failed_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pilot.core.server import monitoring
+
+    ticks: list[str] = []
+
+    def job() -> None:
+        ticks.append("tick")
+        if len(ticks) == 1:
+            raise RuntimeError("one bad tick")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(monitoring.time, "sleep", lambda seconds: None)
+    with pytest.raises(KeyboardInterrupt):
+        monitoring.run_every(10.0, job)
+
+    assert ticks == ["tick", "tick"]
+
+
+def test_main_pings_sites_on_their_own_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from pilot.core.server import monitoring
+    from pilot.core.site import uptime_monitoring
+
+    loops: list[tuple[str, float, object]] = []
+    started = {name: threading.Event() for name in ("uptime", "rollups", "telemetry")}
+
+    def record_loop(interval: float, job: object) -> None:
+        loops.append((threading.current_thread().name, interval, job))
+        if threading.current_thread().name in started:
+            started[threading.current_thread().name].set()
+
+    monkeypatch.setattr(monitoring, "run_every", record_loop)
+
+    monitoring.main()
+
+    assert all(event.wait(timeout=5) for event in started.values())
+    *loops, (name, interval, uptime) = sorted(loops, key=lambda loop: loop[0])
+    assert (name, interval) == ("uptime", monitoring.UPTIME_INTERVAL)
+    assert loops == [
+        ("MainThread", monitoring.METRICS_INTERVAL, monitoring.collect_metrics),
+        ("rollups", monitoring.ROLLUP_INTERVAL, monitoring.update_site_rollups),
+        ("telemetry", monitoring.TELEMETRY_INTERVAL, monitoring.send_telemetry),
+    ]
+    assert isinstance(uptime.__self__, uptime_monitoring.UptimeRunner)
+
+
+def test_site_rollups_update_every_bench_and_survive_one_failure(tmp_path) -> None:
+    from pilot.core.server import monitoring
+
+    benches = [(tmp_path / "a", object()), (tmp_path / "b", object())]
+    updated = []
+
+    def update(self) -> None:
+        updated.append((type(self).__name__, self.bench_path))
+        if self.bench_path == tmp_path / "a":
+            raise OSError("log unreadable")
+
+    with (
+        patch("pilot.core.bench.directory.BenchDirectory.iter_configs", return_value=benches),
+        patch("pilot.core.bench.Bench", side_effect=lambda config, path: SimpleNamespace(path=path)),
+        patch.object(monitoring.UptimeRollup, "__init__", _remember_bench),
+        patch.object(monitoring.UptimeRollup, "update", update),
+        patch.object(monitoring.SiteActivityRollup, "__init__", _remember_bench),
+        patch.object(monitoring.SiteActivityRollup, "update", update),
+    ):
+        monitoring.update_site_rollups()
+
+    assert updated == [
+        ("UptimeRollup", tmp_path / "a"),
+        ("SiteActivityRollup", tmp_path / "a"),
+        ("UptimeRollup", tmp_path / "b"),
+        ("SiteActivityRollup", tmp_path / "b"),
+    ]
+
+
+def _remember_bench(self, bench) -> None:
+    self.bench_path = bench.path

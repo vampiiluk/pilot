@@ -20,6 +20,7 @@ CONFIG_KEYS = (
     "mail_password",
     "auto_email_id",
     "use_tls",
+    "use_ssl",
     "disable_mail_smtp_authentication",
 )
 
@@ -46,6 +47,7 @@ class MailConfig:
 
     @property
     def is_configured(self) -> bool:
+        """Whether the mail settings can send mail."""
         if not (self.server and self.email):
             return False
         try:
@@ -55,6 +57,7 @@ class MailConfig:
         return True
 
     def get_endpoint(self) -> MailEndpoint:
+        """The SMTP endpoint; raise when the settings are invalid."""
         host = self.server.strip()
         if not host:
             raise ValueError("mail_server is required to send alert emails.")
@@ -73,6 +76,7 @@ class MailConfig:
         )
 
     def validate(self) -> None:
+        """Raise when the mail settings are invalid."""
         if self.server:
             self.get_endpoint()
 
@@ -91,7 +95,7 @@ class MailConfig:
             email=config.get("auto_email_id") or config.get("mail_login", ""),
             login=config.get("mail_login", ""),
             password=config.get("mail_password", ""),
-            use_ssl=not config.get("use_tls", 1) if config.get("mail_server") else False,
+            use_ssl=bool(config.get("mail_server") and config.get("use_ssl", not config.get("use_tls", 1))),
         )
 
     def write(self, sites_path: Path) -> None:
@@ -113,6 +117,8 @@ class MailConfig:
             config["mail_port"] = endpoint.port
             config["auto_email_id"] = endpoint.sender
             config["use_tls"] = 0 if endpoint.is_ssl else 1
+            if endpoint.is_ssl:
+                config["use_ssl"] = 1
             if endpoint.username:
                 config["mail_login"] = endpoint.username
                 config["mail_password"] = self.password

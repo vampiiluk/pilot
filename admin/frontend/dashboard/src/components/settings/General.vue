@@ -1,40 +1,39 @@
 <script setup lang="ts">
-import { ErrorMessage, Spinner, Switch, toast } from 'frappe-ui'
+import { Button, Dialog, ErrorMessage, Spinner, Switch, toast } from 'frappe-ui'
 import { onMounted, ref } from 'vue'
+import { benchesApi } from '@/api/benches'
+import { apiErrorMessage, hasApiError } from '@/api/client'
 import { settingsApi } from '@/api/settings'
-import Git from '@/components/settings/Git.vue'
-import LLM from '@/components/settings/LLM.vue'
-import Mail from '@/components/settings/Mail.vue'
-import Notifications from '@/components/settings/Notifications.vue'
-import S3Bucket from '@/components/settings/S3Bucket.vue'
 import SettingsRow from '@/components/settings/SettingsRow.vue'
-import { GENERAL_SECTIONS as sections } from '@/components/settings/sections'
-import Version from '@/components/settings/Version.vue'
-import Workers from '@/components/settings/Workers.vue'
+import CommonSiteConfig from '@/components/settings/CommonSiteConfig.vue'
 import { useSession } from '@/composables/auth/useSession'
 import { errorMessage } from '@/utils/error'
-
-const openSection = defineModel<{ id: string } | null>('openSection')
 
 const { session } = useSession()
 
 const loading = ref(true)
 const saving = ref(false)
 const error = ref('')
-const allowDeveloperMode = ref(false)
+const codeEditor = ref(true)
 const liteMode = ref(false)
 const liteModeSupported = ref(false)
+const hasBucket = ref(false)
+const bucketBackups = ref(true)
+const production = ref(false)
+const restartOpen = ref(false)
+const restarting = ref(false)
+const restartError = ref('')
 
-const toggleAllowDeveloperMode = async (value: boolean) => {
+const toggleCodeEditor = async (value: boolean) => {
   saving.value = true
   error.value = ''
   try {
-    await settingsApi.update({ bench: { allow_developer_mode: value } })
-    allowDeveloperMode.value = value
-    session.developerMode = value
-    toast.success(`Developer mode ${value ? 'allowed' : 'disallowed'}`)
+    await settingsApi.update({ bench: { enable_code_editor: value } })
+    codeEditor.value = value
+    session.codeEditor = value
+    toast.success(`Code editor ${value ? 'turned on' : 'turned off'}`)
   } catch (e) {
-    error.value = errorMessage(e, 'Could not update developer mode setting.')
+    error.value = errorMessage(e, 'Could not update the code editor setting.')
   } finally {
     saving.value = false
   }
@@ -54,12 +53,52 @@ const toggleLiteMode = async (value: boolean) => {
   }
 }
 
+const toggleBucketBackups = async (value: boolean) => {
+  saving.value = true
+  error.value = ''
+  try {
+    await settingsApi.update({ s3: { upload_migration_backups: value } })
+    bucketBackups.value = value
+    toast.success(`Update backups ${value ? 'go to object storage' : 'stay on the disk'}`)
+  } catch (e) {
+    error.value = errorMessage(e, 'Could not update the backup setting.')
+  } finally {
+    saving.value = false
+  }
+}
+
+const openRestart = () => {
+  restartError.value = ''
+  restartOpen.value = true
+}
+
+const restartBench = async () => {
+  restarting.value = true
+  restartError.value = ''
+  try {
+    const data = await benchesApi.restart(session.benchName)
+    if (hasApiError(data)) {
+      restartError.value = apiErrorMessage(data, 'Could not restart the bench.')
+      return
+    }
+    restartOpen.value = false
+    toast.success('Bench restarted')
+  } catch (e) {
+    restartError.value = errorMessage(e, 'Could not restart the bench.')
+  } finally {
+    restarting.value = false
+  }
+}
+
 onMounted(async () => {
   try {
     const data = await settingsApi.get()
-    allowDeveloperMode.value = Boolean(data?.bench?.allow_developer_mode)
+    codeEditor.value = data?.bench?.enable_code_editor ?? true
     liteMode.value = Boolean(data?.lite_mode?.enabled)
     liteModeSupported.value = Boolean(data?.lite_mode?.supported)
+    hasBucket.value = Boolean(data?.s3?.bucket)
+    bucketBackups.value = data?.s3?.upload_migration_backups ?? true
+    production.value = Boolean(data?.production?.enabled)
   } catch {
     error.value = 'Could not load settings.'
   } finally {
@@ -73,31 +112,10 @@ onMounted(async () => {
     <Spinner size="lg" class="text-ink-gray-4" />
   </div>
 
-  <Git v-else-if="openSection?.id === 'github'" />
-  <S3Bucket v-else-if="openSection?.id === 's3-bucket'" />
-  <LLM v-else-if="openSection?.id === 'llm'" />
-  <Notifications v-else-if="openSection?.id === 'notifications'" />
-  <Mail v-else-if="openSection?.id === 'mail'" />
-  <Workers v-else-if="openSection?.id === 'workers'" />
-
   <template v-else>
     <ErrorMessage v-if="error" :message="error" class="mb-4" />
 
-    <div class="-mx-2.5 divide-y divide-outline-alpha-gray-1 hover-merges-dividers">
-      <SettingsRow
-        label="Allow developer mode"
-        description="Enables per-site developer mode and code editor."
-        interactive
-        @click="!saving && toggleAllowDeveloperMode(!allowDeveloperMode)"
-      >
-        <Switch
-          :model-value="allowDeveloperMode"
-          :disabled="saving"
-          @click.stop
-          @update:model-value="toggleAllowDeveloperMode"
-        />
-      </SettingsRow>
-
+    <div class="-mx-3 -mt-3.5 inset-dividers">
       <SettingsRow
         v-if="liteModeSupported"
         label="Lite mode"
@@ -114,18 +132,70 @@ onMounted(async () => {
       </SettingsRow>
 
       <SettingsRow
-        v-for="section in sections"
-        :key="section.id"
-        as="button"
+        label="Code editor"
+        description="Browse and edit the files of installed apps."
         interactive
-        :label="section.label"
-        :description="section.description"
-        @click="openSection = section"
+        @click="!saving && toggleCodeEditor(!codeEditor)"
       >
-        <span class="size-4 text-ink-gray-5 lucide-chevron-right" aria-hidden="true" />
+        <Switch
+          :model-value="codeEditor"
+          :disabled="saving"
+          @click.stop
+          @update:model-value="toggleCodeEditor"
+        />
       </SettingsRow>
 
-      <Version />
+      <SettingsRow
+        v-if="hasBucket"
+        label="Keep update backups in object storage"
+        description="Pilot backs up sites to the bucket before an update, not to the disk."
+        interactive
+        @click="!saving && toggleBucketBackups(!bucketBackups)"
+      >
+        <Switch
+          :model-value="bucketBackups"
+          :disabled="saving"
+          @click.stop
+          @update:model-value="toggleBucketBackups"
+        />
+      </SettingsRow>
+
+      <section class="px-3 py-3.5">
+        <CommonSiteConfig />
+      </section>
+
+      <SettingsRow
+        label="Bench processes"
+        :description="
+          production
+            ? 'Restart web, workers, scheduler and realtime. Sites stop for a few seconds.'
+            : 'Restart is for production benches. On a dev bench, stop the runner and run pilot start again.'
+        "
+      >
+        <Button label="Restart" :disabled="!production" @click="openRestart" />
+      </SettingsRow>
     </div>
   </template>
+
+  <Dialog
+    :model-value="restartOpen"
+    title="Restart bench"
+    size="sm"
+    @update:model-value="(open: boolean) => !restarting && (restartOpen = open)"
+  >
+    <p class="text-ink-gray-7 text-p-base">
+      Web, workers, scheduler and realtime restart. Sites stop for a few seconds, and running
+      background jobs stop.
+    </p>
+
+    <ErrorMessage v-if="restartError" :message="restartError" class="mt-3" />
+
+    <template #actions>
+      <div class="flex justify-end gap-2">
+        <Button variant="ghost" :disabled="restarting" @click="restartOpen = false">Cancel</Button>
+
+        <Button variant="solid" :loading="restarting" @click="restartBench">Restart bench</Button>
+      </div>
+    </template>
+  </Dialog>
 </template>

@@ -117,3 +117,71 @@ def test_site_creation_rejects_symlinked_sites_root(tmp_path: Path) -> None:
 
     assert create.status_code == 422
     queue.assert_not_called()
+
+
+def test_list_sites_labels_each_site_by_its_primary_domain(tmp_path: Path) -> None:
+    bench_root = tmp_path / "benches" / "current"
+    client = _client(bench_root)
+    _write_site(bench_root, "plain.localhost")
+    _write_site(bench_root, "custom.localhost")
+    config = {"installed_apps": [], "domains": ["erp.example.com"], "host_name": "https://erp.example.com"}
+    (bench_root / "sites" / "custom.localhost" / "site_config.json").write_text(json.dumps(config))
+
+    response = client.get("/api/v1/sites")
+
+    labels = {site["name"]: site["primary_domain"] for site in response.get_json()}
+    assert response.status_code == 200
+    assert labels == {"plain.localhost": "plain.localhost", "custom.localhost": "erp.example.com"}
+
+
+def test_list_sites_includes_uptime_and_requests_from_the_hourly_rollups(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    bench_root = tmp_path / "benches" / "current"
+    client = _client(bench_root)
+    _write_site(bench_root, "s.localhost")
+    now = datetime.now(UTC)
+    logs = bench_root / "logs"
+    logs.mkdir(exist_ok=True)
+    uptime = [
+        {"time": (now - timedelta(minutes=minutes)).isoformat(), "site": "s.localhost", "up": up}
+        for minutes, up in [(30, True), (20, False), (10, True), (5, True)]
+    ]
+    (logs / "uptime.json.log").write_text("\n".join(json.dumps(record) for record in uptime) + "\n")
+    requests = [
+        {
+            "timestamp": (now - timedelta(minutes=5)).isoformat(),
+            "site": "s.localhost",
+            "transaction_type": "request",
+            "duration": 1,
+            "request": {"path": "/app"},
+        },
+        {
+            "timestamp": (now - timedelta(minutes=4)).isoformat(),
+            "site": "s.localhost",
+            "transaction_type": "request",
+            "duration": 1,
+            "request": {"path": "/api/method/ping"},
+        },
+        {
+            "timestamp": (now - timedelta(minutes=3)).isoformat(),
+            "site": "s.localhost",
+            "transaction_type": "job",
+            "duration": 1,
+        },
+    ]
+    (logs / "monitor.json.log").write_text("\n".join(json.dumps(record) for record in requests) + "\n")
+    assert client.get("/api/v1/sites").get_json()[0]["uptime_percent"] is None
+
+    from pilot.core.bench import Bench
+    from pilot.core.site.activity_rollup import SiteActivityRollup
+    from pilot.core.site.hourly_rollup import UptimeRollup
+
+    UptimeRollup(Bench(bench_root)).update()
+    SiteActivityRollup(Bench(bench_root)).update()
+    site = client.get("/api/v1/sites").get_json()[0]
+
+    assert site["uptime_percent"] == 75.0
+    assert sum(site["requests"]) == 1
+    assert len(site["requests"]) == 24
+    assert site["ssl"] is False

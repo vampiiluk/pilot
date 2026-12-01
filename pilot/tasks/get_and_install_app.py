@@ -27,34 +27,48 @@ class GetAndInstallAppTask(Task):
             self.sites = [self.site]
 
     def run(self) -> None:
+        """Get the app and install it on the sites."""
         result = self.fetch()
         self.reload_for_new_app()
         self.install_on_sites(result.app)
 
-    @step("reload", "Reload workers for the new app")
+    @step("reload", "Reload workers for the new app", icon="lucide-refresh-cw")
     def reload_for_new_app(self) -> None:
         """install-app enqueues jobs that import the app, and the running workers
         were started before it existed - they must restart before the site install."""
-        self.bench.reload_workers()
+        self.bench.reload_workers(raises=True)
 
-    @step("fetch", lambda self: f"Fetch {self.marketplace_app or self.repo}")
     def fetch(self) -> AppInstallResult:
+        """Get the app into the bench."""
         # Marketplace apps can bring dependency apps; raw repos do not.
-        commit = ""
-        if self.marketplace_app:
-            resolver = Marketplace(self.bench).find_app(self.marketplace_app)
-            commit = resolver.commit
-            app = App(AppConfig(name=resolver.app, repo=resolver.repo, branch=resolver.branch), self.bench)
-        else:
-            app = App.from_repo(self.bench, self.repo, self.branch)
+        app, commit = self.look_up()
         return app.install(
-            install_dependencies=bool(self.marketplace_app), commit=commit, on_progress=self.report
+            install_dependencies=bool(self.marketplace_app),
+            commit=commit,
+            on_progress=self.report,
+            on_step=self.step,
         )
 
+    @step("fetch", lambda self: f"Fetch {self.marketplace_app or self.repo}", icon="lucide-download")
+    def look_up(self) -> tuple[App, str]:
+        """The app to install and the commit to pin it at."""
+        if not self.marketplace_app:
+            return App.from_repo(self.bench, self.repo, self.branch), ""
+
+        resolver = Marketplace(self.bench).find_app(self.marketplace_app)
+        app = App(AppConfig(name=resolver.app, repo=resolver.repo, branch=resolver.branch), self.bench)
+        return app, resolver.commit
+
     def install_on_sites(self, app: App) -> None:
+        """Install the app on each site."""
         for site in self.sites:
             safe_key = site.replace(".", "_").replace("-", "_")
-            with self.step(f"install_{safe_key}_{app.config.name}", f"Install {app.config.name} on {site}"):
+            target = "" if len(self.sites) == 1 else f" on {site}"
+            with self.step(
+                f"install_{safe_key}_{app.config.name}",
+                f"Install {app.config.name}{target}",
+                icon="lucide-package-plus",
+            ):
                 self.bench.site(site).install_app(app)
 
 

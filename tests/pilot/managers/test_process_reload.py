@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import ANY
+
+import pytest
 
 from pilot.managers.processes.definitions import ProcessDefinition
 from pilot.managers.processes.local import ProcessManager
@@ -118,9 +122,9 @@ def test_site_app_tasks_clear_the_site_cache_instead_of_reloading() -> None:
 
 
 def test_reload_workers_callback_is_registered() -> None:
-    from pilot.internal.tasks.callbacks import validate_callback
+    from pilot.internal.tasks.callbacks import CallbackOperations
 
-    assert validate_callback({"operation": "reload-workers", "args": {"web_only": False}}) == {
+    assert CallbackOperations.validate({"operation": "reload-workers", "args": {"web_only": False}}) == {
         "operation": "reload-workers",
         "args": {"web_only": False},
     }
@@ -128,15 +132,19 @@ def test_reload_workers_callback_is_registered() -> None:
 
 def test_reload_workers_callback_reloads_the_bench(tmp_path: Path, monkeypatch) -> None:
     from pilot.core.bench import Bench
-    from pilot.internal.tasks.callbacks import run_callback
+    from pilot.internal.tasks.callbacks import CallbackOperations
 
     make_bench(tmp_path).config.write(tmp_path)
-    scopes: list[bool] = []
-    monkeypatch.setattr(Bench, "reload_workers", lambda self, web_only=False: scopes.append(web_only))
+    scopes: list[tuple[bool, bool]] = []
+    monkeypatch.setattr(
+        Bench, "reload_workers", lambda self, web_only=False, raises=False: scopes.append((web_only, raises))
+    )
 
-    run_callback({"operation": "reload-workers", "args": {"web_only": False}}, {"bench_root": str(tmp_path)})
+    CallbackOperations({"bench_root": str(tmp_path)}).run(
+        {"operation": "reload-workers", "args": {"web_only": False}}
+    )
 
-    assert scopes == [False]
+    assert scopes == [(False, True)]
 
 
 def test_get_and_install_reloads_before_installing_on_the_site(tmp_path: Path) -> None:
@@ -158,7 +166,7 @@ def test_get_and_install_reloads_before_installing_on_the_site(tmp_path: Path) -
     ):
         task.run()
 
-    assert order.mock_calls == [call.reload(), call.install(ANY)]
+    assert order.mock_calls == [call.reload(raises=True), call.install(ANY)]
 
 
 def test_stop_all_stops_redis_after_the_workload(tmp_path: Path, monkeypatch) -> None:
@@ -172,3 +180,63 @@ def test_stop_all_stops_redis_after_the_workload(tmp_path: Path, monkeypatch) ->
     manager._stop_all()
 
     assert waves == [["web", "admin"], ["redis_cache", "redis_queue"]]
+
+
+def test_dev_child_cannot_consume_the_launchers_script_input(tmp_path: Path) -> None:
+    output = tmp_path / "child-input"
+    script = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from pilot.managers.processes.definitions import ProcessDefinition
+from pilot.managers.processes.local import ProcessManager
+
+bench = SimpleNamespace(config=SimpleNamespace(watch_admin_js=False), pids_path=Path(sys.argv[1]))
+manager = ProcessManager(bench)
+definition = ProcessDefinition(
+    name="probe",
+    argv=[sys.executable, "-c",
+          "import sys; from pathlib import Path; Path(sys.argv[1]).write_text(sys.stdin.read())",
+          sys.argv[2]],
+    log_file=Path(sys.argv[1]) / "probe.log",
+)
+manager._spawn(definition)
+assert manager._procs["probe"].wait(timeout=5) == 0
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(output)],
+        input="remaining migration script\n",
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+
+    assert output.read_text() == ""
+
+
+def test_spawn_skips_a_noncritical_process_that_cannot_launch(tmp_path: Path, monkeypatch) -> None:
+    manager = _manager(tmp_path, monkeypatch)
+    missing = ProcessDefinition(
+        name="app-x", argv=["true"], log_file=Path("/dev/null"), working_dir=tmp_path / "gone", critical=False
+    )
+
+    manager._spawn(missing)
+
+    assert "app-x" not in manager._procs
+
+
+def test_failed_critical_launch_stops_the_running_processes(tmp_path: Path, monkeypatch) -> None:
+    manager = _manager(tmp_path, monkeypatch)
+    running = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    manager._procs = {"web": running}
+    missing = ProcessDefinition(
+        name="x", argv=["true"], log_file=Path("/dev/null"), working_dir=tmp_path / "gone"
+    )
+    sigterm = signal.getsignal(signal.SIGTERM)
+
+    with pytest.raises(OSError):
+        manager._run_processes([missing])
+
+    assert running.poll() is not None
+    assert signal.getsignal(signal.SIGTERM) is sigterm
