@@ -25,13 +25,8 @@
         add_header Cache-Control "public, immutable";
     }
 
-    {# the full Admin dashboard also runs under the site's /_pilot mount; Pilot gets only its own pilot_sid cookie, never the site's #}
-    location = /_pilot {
-        absolute_redirect off;
-        return 301 /_pilot/$is_args$args;
-    }
-
-    location ^~ /_pilot/ {
+    {# the site code editor and its sign-in; Pilot gets only its own pilot_sid cookie, never the site's #}
+    location ~ ^/_pilot/(login|editor/site/[^/]+|api/v1/(bootstrap|health|auth/session|sites/[^/]+/editor/.+))$ {
         rewrite ^/_pilot(/.*)$ $1 break;
         proxy_pass         http://127.0.0.1:{{ admin_port }};
         proxy_read_timeout 120;
