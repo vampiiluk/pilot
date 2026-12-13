@@ -64,8 +64,12 @@ class App:
 
     @classmethod
     def from_repo(cls, bench: "Bench", repo: str, branch: str = "") -> "App":
-        """Create an App from a git URL, rejecting the framework app."""
+        """Create an App from a git URL, rejecting the framework app. A listed repository
+        takes its registry name, as `get-app <name>` does, so the registry finds it."""
         from pathlib import PurePosixPath
+
+        from pilot.integrations.git.base import same_repository
+        from pilot.integrations.marketplace import Marketplace
 
         name = PurePosixPath(repo.rstrip("/")).name
         if name.endswith(".git"):
@@ -75,7 +79,15 @@ class App:
                 "'frappe' is the base framework, not an app - it can't be added "
                 "with get-app. It's set up when the bench itself is created."
             )
-        return cls(AppConfig(name=name, repo=repo, branch=branch), bench)
+        listed_name = next(
+            (
+                entry["name"]
+                for entry in Marketplace.registry()
+                if same_repository(repo, entry.get("repo", ""))
+            ),
+            name,
+        )
+        return cls(AppConfig(name=listed_name, repo=repo, branch=branch), bench)
 
     @classmethod
     def scaffold(
@@ -242,8 +254,17 @@ class App:
 
     @property
     def has_page_islands(self) -> bool:
-        """Whether the app has Frappe UI pages, whose islands Frappe builds."""
-        return any((self.path / self.config.name).glob("*/page/*/*.island.js"))
+        """Whether the app has Frappe UI pages whose islands Frappe builds: those that name no
+        island of the app's own build, as Frappe's `ui/vite/island/pages.js` reads them."""
+        return any(
+            page.stem == page.parent.name and self.is_frappe_built_page(json.loads(page.read_text()))
+            for page in (self.path / self.config.name).glob("*/page/*/*.json")
+        )
+
+    @staticmethod
+    def is_frappe_built_page(page: dict) -> bool:
+        """Whether this page json is a Frappe UI page that Frappe's page-island build makes."""
+        return page.get("doctype") == "Page" and page.get("type") == "Frappe UI" and not page.get("island")
 
     @property
     def has_studio_apps(self) -> bool:

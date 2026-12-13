@@ -41,6 +41,10 @@ class _FakeBench:
     def python(self, value: Path | None) -> None:
         self._python = value
 
+    @property
+    def staging_path(self) -> Path:
+        return self.apps_path.parent / ".staging"
+
     def apps(self) -> list[App]:
         apps = []
         for child in self.apps_path.iterdir():
@@ -534,6 +538,135 @@ def test_frappe_compatibility_ignores_an_app_that_is_not_installed(tmp_path: Pat
     FrappeCompatibilityCheck().run(app)
 
 
+def _make_app_supporting(bench_root: Path, entry: str) -> App:
+    return _make_app(
+        bench_root,
+        "myapp",
+        f'[project]\nname = "myapp"\n\n[tool.bench.optional-frappe-dependencies]\n{entry}\n',
+        {"myapp/hooks.py": "app_name = 'myapp'\n"},
+    )
+
+
+def _make_whatsapp_at(bench_root: Path, version: str) -> None:
+    package = bench_root / "apps" / "whatsapp" / "whatsapp"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(f'__version__ = "{version}"\n')
+
+
+@pytest.mark.parametrize("installed", ["1.7.2", None], ids=["in range", "not on the bench"])
+def test_frappe_compatibility_passes_an_optional_app(tmp_path: Path, installed: str | None) -> None:
+    """Optional means a bench without the app is fine."""
+    if installed:
+        _make_whatsapp_at(tmp_path, installed)
+    FrappeCompatibilityCheck().run(_make_app_supporting(tmp_path, 'whatsapp = ">=1.7.0,<2.0.0"'))
+
+
+def test_frappe_compatibility_fails_an_optional_app_out_of_range(tmp_path: Path) -> None:
+    _make_whatsapp_at(tmp_path, "2.1.0")
+    app = _make_app_supporting(tmp_path, 'whatsapp = ">=1.7.0,<2.0.0"')
+
+    with pytest.raises(AppValidationError, match=r"needs whatsapp >=1\.7\.0,<2\.0\.0, but 2\.1\.0"):
+        FrappeCompatibilityCheck().run(app)
+
+
+@pytest.mark.parametrize(
+    ("bench_tables", "message"),
+    [
+        ('[tool]\nbench = "oops"\n', r"invalid \[tool\.bench\]"),
+        (
+            '[tool.bench]\noptional-frappe-dependencies = ["whatsapp>=1.7.0"]\n',
+            r"invalid \[tool\.bench\.optional-frappe-dependencies\]",
+        ),
+    ],
+)
+def test_frappe_compatibility_reports_the_apps_own_malformed_tables(
+    tmp_path: Path, bench_tables: str, message: str
+) -> None:
+    app = _make_app(
+        tmp_path, "myapp", f'[project]\nname = "myapp"\n\n{bench_tables}', {"myapp/hooks.py": ""}
+    )
+    with pytest.raises(AppValidationError, match=message):
+        FrappeCompatibilityCheck().run(app)
+
+
+@pytest.mark.parametrize("updated", ["myapp", "raven"])
+def test_frappe_compatibility_ignores_pypi_extras_named_like_an_app(tmp_path: Path, updated: str) -> None:
+    """`raven` on PyPI is the Sentry client at 6.x; the Raven app on the bench is at 2.x."""
+    apps = {
+        "myapp": _make_app(
+            tmp_path,
+            "myapp",
+            '[project]\nname = "myapp"\n\n[project.optional-dependencies]\nsentry = ["raven>=6.10,<7"]\n',
+            {"myapp/hooks.py": ""},
+        ),
+        "raven": _make_app(
+            tmp_path,
+            "raven",
+            '[project]\nname = "raven"\n',
+            {"raven/hooks.py": "", "raven/__init__.py": '__version__ = "2.6.0"\n'},
+        ),
+    }
+    FrappeCompatibilityCheck().run(apps[updated])
+
+
+def _make_crm_supporting_whatsapp_1(bench_root: Path, table: str = "optional-frappe-dependencies") -> None:
+    _make_app(
+        bench_root,
+        "crm",
+        f'[project]\nname = "crm"\n\n[tool.bench.{table}]\nwhatsapp = ">=1.7.0,<2.0.0"\n',
+        {"crm/hooks.py": "app_name = 'crm'\n"},
+    )
+
+
+def _make_whatsapp_revision(bench_root: Path, version: str) -> App:
+    return _make_app(
+        bench_root,
+        "whatsapp",
+        '[project]\nname = "whatsapp"\n',
+        {
+            "whatsapp/hooks.py": "app_name = 'whatsapp'\n",
+            "whatsapp/__init__.py": f'__version__ = "{version}"\n',
+        },
+    )
+
+
+@pytest.mark.parametrize("table", ["optional-frappe-dependencies", "frappe-dependencies"])
+def test_frappe_compatibility_fails_an_update_past_what_another_app_supports(
+    tmp_path: Path, table: str
+) -> None:
+    """Updating whatsapp to 2.x is caught on the whatsapp update, not only when CRM next moves."""
+    _make_crm_supporting_whatsapp_1(tmp_path, table)
+    whatsapp = _make_whatsapp_revision(tmp_path, "2.1.0")
+
+    with pytest.raises(
+        AppValidationError, match=r"crm supports whatsapp >=1\.7\.0,<2\.0\.0, but this revision is 2\.1\.0"
+    ):
+        FrappeCompatibilityCheck().run(whatsapp)
+
+
+def test_frappe_compatibility_passes_an_update_another_app_supports(tmp_path: Path) -> None:
+    _make_crm_supporting_whatsapp_1(tmp_path)
+    FrappeCompatibilityCheck().run(_make_whatsapp_revision(tmp_path, "1.8.0"))
+
+
+@pytest.mark.parametrize(
+    "crm_pyproject",
+    [
+        "[project\n",
+        '[project]\nname = "crm"\n\n[tool]\nbench = "oops"\n',
+        '[project]\nname = "crm"\n\n[tool]\nbench = ["oops"]\n',
+        'tool = "oops"\n',
+        '[tool.bench]\noptional-frappe-dependencies = "oops"\n',
+    ],
+)
+def test_frappe_compatibility_leaves_another_apps_broken_pyproject_to_its_own_validation(
+    tmp_path: Path, crm_pyproject: str
+) -> None:
+    """Invalid TOML or a table of the wrong type in CRM must not block updating whatsapp."""
+    _make_app(tmp_path, "crm", crm_pyproject, {"crm/hooks.py": "app_name = 'crm'\n"})
+    FrappeCompatibilityCheck().run(_make_whatsapp_revision(tmp_path, "2.1.0"))
+
+
 def test_fixtures_pass_when_every_file_parses(tmp_path: Path) -> None:
     app = _make_app(
         tmp_path,
@@ -977,6 +1110,20 @@ def test_validation_env_reuses_framework_source_but_packages_app(tmp_path: Path)
         assert result.stdout.strip() == "after before"
     finally:
         env.delete()
+
+
+def test_validation_env_lives_on_the_bench_disk(monkeypatch, tmp_path: Path) -> None:
+    """A tmpfs /tmp is too small for frappe's dependencies, and uv can only
+    hardlink from its cache when the env shares the bench's filesystem."""
+    from pilot.core.app.validator.utils import tmp_env as tmp_env_module
+
+    monkeypatch.setattr(tmp_env_module, "ensure_uv", lambda: "uv")
+    monkeypatch.setattr(tmp_env_module, "run_command", lambda argv, **kwargs: None)
+    bench = _FakeBench(apps_path=tmp_path / "apps", env_path=tmp_path / "env")
+
+    env = tmp_env_module.TmpEnv().create(bench)
+
+    assert env.path.parent == bench.staging_path
 
 
 def test_validation_env_installs_uv_when_the_host_has_none(monkeypatch, tmp_path: Path) -> None:

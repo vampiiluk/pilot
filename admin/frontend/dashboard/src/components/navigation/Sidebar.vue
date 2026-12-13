@@ -47,18 +47,6 @@ const isActive = (to: string) => route.path === to || route.path.startsWith(`${t
 </script>
 
 <template>
-  <!--
-    `collapsible` is the factor `shouldCollapse` multiplies:
-    `collapsible && (collapsed ?? isMobile)`. It defaults to true, so on mobile the
-    sidebar collapses and frappe-ui's labels take `w-0 overflow-hidden opacity-0` —
-    every label disappears while its icon span stays visible.
-
-    Pinning `collapsible` false on mobile keeps the labels; leaving it true on
-    desktop preserves the auto-collapsing rail. Do not pass `disable-collapse`: that
-    prop belongs to frappe-ui's 1.0.0-beta line, and defineProps does not reject
-    unknown attributes, so it would land on the <nav> as dead markup and this would
-    silently regress again.
-  -->
   <Sidebar
     v-model:collapsed="isSidebarCollapsed"
     :collapsible="!isMobile"
